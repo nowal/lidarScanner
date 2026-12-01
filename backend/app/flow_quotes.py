@@ -695,6 +695,7 @@ async def create_quote_request(
     thread_id: str,
     measurements: dict[str, Any],
     quote_draft: dict[str, Any] | None,
+    expected_scan_revision: str | None = None,
 ) -> QuoteRequestRecord:
     room_measurements, room_key, room_name = _room_measurements(state)
     if room_measurements is not None:
@@ -729,7 +730,8 @@ async def create_quote_request(
             list(state.slots.materials), measurements,
         ),
     )
-    await save_request_snapshot(record)
+    await save_request_snapshot(record, require_model=expected_scan_revision is not None,
+                                expected_revision=expected_scan_revision)
     state.quote_request = QuoteRequestRef(id=record.id, status="submitted")
     state.mark_complete(FlowStep.QUOTE_REQUEST)
     return record

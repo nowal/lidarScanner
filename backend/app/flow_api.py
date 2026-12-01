@@ -303,14 +303,21 @@ async def submit_quote_request(
                 },
             )
 
-    if state.home_id:
-        from .flow.home_registry import load_index_async
-        index = await load_index_async(state.home_id)
-        if index and index.upload and not index.upload.get("modelsReady"):
-            return JSONResponse(status_code=409, content={
-                "schemaVersion": SCHEMA_VERSION, "error": "scan_upload_pending",
-                "missingSlots": ["final_model_upload"],
-            })
+    # A home ID or client-reported measurements alone do not establish that
+    # there is an owned, complete scan to send to providers.
+    owner = await _scan_upload_owner(state.home_id, x_homeowner_token)
+    from .flow import scan_uploads
+    upload = await scan_uploads.transition(state.home_id, "read")
+    published = (upload or {}).get("publishedIndex") or {}
+    metadata = published.get("upload") or {}
+    if not upload or upload.get("ownerId") != owner:
+        raise HTTPException(403, "This scan belongs to another homeowner")
+    if (not metadata.get("modelsReady") or not metadata.get("revision")
+            or metadata.get("revision") != upload.get("revision")):
+        return JSONResponse(status_code=409, content={
+            "schemaVersion": SCHEMA_VERSION, "error": "scan_upload_pending",
+            "missingSlots": ["final_model_upload"],
+        })
     if state.home_id and state.homeowner_id:
         from .quote_intake.lifecycle import validate_direct_submission
         from uuid import uuid5, NAMESPACE_URL
@@ -323,6 +330,7 @@ async def submit_quote_request(
         thread_id=body.threadId,
         measurements=measurements,
         quote_draft=None,
+        expected_scan_revision=metadata["revision"],
     )
     if state.home_id and state.homeowner_id:
         from .quote_intake.lifecycle import attach_legacy_submission

@@ -32,6 +32,19 @@ def make_state(**kwargs) -> FlowState:
 
 # ---------------------------------------------------------------- SOW §3 gate
 class TestScanGate:
+    def test_initial_scan_can_be_invited_but_request_is_blocked(self, engine):
+        state = make_state()
+        state.slots.project_type = "Junk Removal"
+        state.slots.scope_options = ["furniture"]
+        state.slots.zip = "37130"
+        state.slots.contact_email = "dana@example.com"
+        state.request_accepted = True
+        gates = engine.evaluate_gates(state, "please send my request")
+        assert not gates.can_submit_quote_request
+        assert not gates.can_present_request_card
+        assert "scan" in engine.missing_submission_slots(state)
+        assert not enforcement.check("Let's scan the project space when you're ready.", gates)
+
     @pytest.mark.parametrize(
         "scan_state",
         [
@@ -157,7 +170,7 @@ class TestOrderingGates:
         assert gates.reasons["can_ask_address"] == "zip not captured yet"
 
     def test_submission_requires_full_slots(self, engine):
-        state = make_state()
+        state = make_state(home_id="scan-1")
         state.slots.project_type = "Painting"
         state.slots.scope_options = ["walls only"]
         gates = engine.evaluate_gates(state, "submit it")
@@ -175,7 +188,7 @@ class TestOrderingGates:
     def test_submission_does_not_require_an_address(self, engine):
         """Holding a request hostage to an address the homeowner won't give
         loses the lead; zip routes it well enough (client decision, Sep 12)."""
-        state = make_state()
+        state = make_state(home_id="scan-1")
         state.slots.project_type = "Painting"
         state.slots.scope_options = ["walls only"]
         state.slots.zip = "37203"
@@ -187,7 +200,7 @@ class TestOrderingGates:
         assert engine.missing_submission_slots(state, require_values=True) == []
 
     def test_homeowner_identity_satisfies_contact(self, engine):
-        state = make_state(homeowner_id="ho-123")
+        state = make_state(homeowner_id="ho-123", home_id="scan-1")
         state.slots.project_type = "Painting"
         state.slots.scope_options = ["walls only"]
         state.slots.zip = "37203"
@@ -197,7 +210,7 @@ class TestOrderingGates:
     def test_card_withheld_until_the_homeowner_agrees(self, engine):
         """The complaint that started this (Sep 12): a confirm-and-send card
         appearing before anyone asked for one."""
-        state = make_state()
+        state = make_state(home_id="scan-1")
         state.slots.project_type = "Painting"
         state.slots.scope_options = ["walls only"]
         state.slots.zip = "37203"

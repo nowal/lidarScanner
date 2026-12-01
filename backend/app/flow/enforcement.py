@@ -240,9 +240,10 @@ def check(
             violations.append(Violation("request_card_claimed_but_absent", m.group(0)))
     if not gates.can_prompt_additional_scan:
         m = _SCAN_SUGGESTION.search(text)
-        if m:
+        additional = re.search(r"(?i)\b(?:another|next|more|rescan|again|extend|rest of)\b", text)
+        if m and (not gates.reasons.get("initial_scan_needed") or additional):
             violations.append(Violation("scan_suggestion_while_processing", m.group(0)))
-    else:
+    elif gates.can_prompt_additional_scan:
         # Gate open: the stated scope decides how wide an invitation may be.
         mode = gates.extension_prompt_mode
         if mode == "none":

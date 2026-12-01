@@ -25,7 +25,7 @@ PRICING_MESSAGE = "What would it cost to paint this room and can you help me get
 
 def _ready_state(thread_id: str, **kwargs) -> FlowState:
     """Everything a request needs — and deliberately no address."""
-    state = FlowState(thread_id=thread_id, opening_delivered=True, user_turns=4)
+    state = FlowState(thread_id=thread_id, home_id="scan-1", opening_delivered=True, user_turns=4)
     state.slots.first_name = "Dana"
     state.slots.project_type = "Painting"
     state.slots.scope_options = ["walls only"]

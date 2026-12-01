@@ -310,11 +310,58 @@ async def test_quote_request_missing_slots_returns_409():
 
 
 @pytest.mark.asyncio
+async def test_fully_described_request_cannot_be_submitted_without_a_scan():
+    token = await _full_slots_token("thread-no-scan")
+    async with client() as http:
+        response = await http.post("/api/v1/ai/quote-requests", json={
+            "threadId": "thread-no-scan", "flowToken": token, "confirm": True,
+            "homeContext": sample_context(),
+        }, headers=auth_headers())
+    assert response.status_code == 409
+    assert "scan" in response.json()["missingSlots"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_rejects_pending_or_foreign_scan(monkeypatch):
+    from app import flow_api
+    from app.flow import scan_uploads
+    from test_quote_media import HOME, OWNER, REV, index
+    async def owner(*args): return OWNER
+    upload = {"ownerId": OWNER, "revision": REV, "publishedIndex": index()}
+    async def transition(*args, **kwargs): return upload
+    monkeypatch.setattr(flow_api, "_scan_upload_owner", owner)
+    monkeypatch.setattr(scan_uploads, "transition", transition)
+    state = _full_slots_state("thread-scan-gate")
+    state.home_id = HOME
+    await flow_runtime.persist_flow_state(state)
+    body = {"threadId": state.thread_id, "flowToken": flow_runtime.encode_flow_token(state), "confirm": True}
+    async with client() as http:
+        upload["revision"] = "new-revision"
+        pending = await http.post("/api/v1/ai/quote-requests", json=body, headers=auth_headers())
+        assert pending.status_code == 409
+        assert pending.json()["error"] == "scan_upload_pending"
+        upload["ownerId"] = "another-owner"
+        foreign = await http.post("/api/v1/ai/quote-requests", json=body, headers=auth_headers())
+        assert foreign.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_quote_lifecycle_end_to_end(monkeypatch):
+    from app import flow_api
+    from app.flow import scan_uploads
+    from test_quote_media import HOME, OWNER, REV, index
+    async def owner(*args): return OWNER
+    upload = {"ownerId": OWNER, "revision": REV, "publishedIndex": index()}
+    async def transition(*args, **kwargs): return upload
+    monkeypatch.setattr(flow_api, "_scan_upload_owner", owner)
+    monkeypatch.setattr(scan_uploads, "transition", transition)
     monkeypatch.setattr(settings, "ops_token", "ops-secret", raising=False)
     ops_headers = {"Authorization": "Bearer ops-secret"}
     thread_id = "thread-q1"
-    token = await _full_slots_token(thread_id)
+    state = _full_slots_state(thread_id)
+    state.home_id = HOME
+    await flow_runtime.persist_flow_state(state)
+    token = flow_runtime.encode_flow_token(state)
 
     async with client() as http:
         # Submit (step 9).

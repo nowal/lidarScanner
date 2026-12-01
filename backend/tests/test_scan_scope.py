@@ -453,10 +453,21 @@ def test_the_email_says_one_room_or_whole_home_and_still_withholds_the_address()
 
 @pytest.mark.asyncio
 async def test_submission_copies_scope_from_flow_state_into_the_record(monkeypatch):
+    from app import flow_api
+    from app.flow import scan_uploads
+    from test_quote_media import HOME, OWNER, REV, index
+    raw = index()
+    raw["rooms"][1]["name"] = "hall bath"
+    async def owner(*args): return OWNER
+    async def transition(*args, **kwargs):
+        return {"ownerId": OWNER, "revision": REV, "publishedIndex": raw}
+    monkeypatch.setattr(flow_api, "_scan_upload_owner", owner)
+    monkeypatch.setattr(scan_uploads, "transition", transition)
     monkeypatch.setattr(settings, "ops_token", "ops-secret", raising=False)
     state = make_state(scope_intent=ScopeIntent.SELECTED_ROOMS, scope_rooms=["kitchen", "hall bath"],
                        slots=Slots(first_name="Dana", zip="37203", project_type="Painting",
                                    scope_options=["walls"], address="9 Secret Lane", contact_email="d@example.com"))
+    state.home_id = HOME
     await flow_runtime.persist_flow_state(state)
     async with client() as http:
         submitted = await http.post("/api/v1/ai/quote-requests",

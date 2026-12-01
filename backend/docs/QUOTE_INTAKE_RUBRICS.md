@@ -10,14 +10,14 @@ Each service has one YAML block. Change its questions, priorities, and provider-
 
 The chat never reads or measures the 3D model. Once the homeowner's decisions are sufficiently clear, the provider manually reviews the model for dimensions, quantities, layout, counts, visible features, and other price inputs. Technical suitability, concealed conditions, diagnosis, code, and feasibility remain provider assessments. The homeowner should not be asked to reproduce model measurements or make technical conclusions. An explicit inclusive scope such as “everything,” “all windows,” or “the whole room” is a valid homeowner decision.
 
-Questions are examples, not required verbatim wording. They must adapt to what the homeowner already said. No service entry may override the global no-measurement, no-visual-claims, no-invented-facts, or privacy rules. A conditional decision uses a structured `when` condition based on another field, with an optional validated `and_field`/`and_equals` pair when two known choices determine applicability; the loader must validate referenced fields and allowed values rather than execute a text expression.
+Questions are examples, not required verbatim wording. They must adapt to what the homeowner already said and should sound like a natural continuation of the conversation rather than a checklist. A question's intent matters more than its exact phrasing. No service entry may override the global no-measurement, no-visual-claims, no-invented-facts, or privacy rules. A conditional decision uses a structured `when` condition based on another field, with an optional validated `and_field`/`and_equals` pair when two known choices determine applicability; the loader must validate referenced fields and allowed values rather than execute a text expression.
 
 Adding a service here does not automatically add it to provider routing. A non-null `catalog_service` must exactly match the supported catalog. Use `null` for an unmapped service and have the application mark it for human routing review. Test edits before deploying or explicitly reloading the document. Pin a validated document version and content hash to each new intake; preserve the snapshot for conversations already underway.
 
 ## Common rules
 
 ```yaml
-rubric_version: quote-intake-v1.16
+rubric_version: quote-intake-v1.18
 common:
   required:
     - id: desired_outcome
@@ -835,26 +835,32 @@ decisions:
     category: scope
     unknown_outcome: needs_provider_review
     defer: []
-  - id: removal_location
+  - id: scan_coverage
     priority: 2
+    question: "Just to make sure the quote covers everything, is everything you want removed included in the scan, or is there anything else that still needs to be scanned?"
+    category: scope
+    unknown_outcome: needs_provider_review
+    defer: [unknown]
+  - id: removal_location
+    priority: 3
     question: "Will the items be set out, or should the crew remove them from where they are?"
     category: logistics
     unknown_outcome: needs_provider_review
     defer: [provider_recommendation, unknown]
   - id: special_disposal
-    priority: 3
+    priority: 4
     question: "Does the load include paint, chemicals, batteries, tires, refrigerants, construction debris, or anything else that may need special disposal?"
     category: scope
     unknown_outcome: needs_provider_review
     defer: [not_applicable, unknown]
   - id: heavy_disassembly
-    priority: 4
+    priority: 5
     question: "Does anything require disassembly or unusually heavy handling, such as a treadmill, safe, hot tub, or built-in item?"
     category: logistics
     unknown_outcome: needs_provider_review
     defer: [not_applicable, unknown]
   - id: removal_preferences
-    priority: 5
+    priority: 6
     question: "Do you have a removal deadline or preferences for donation, recycling, or a final sweep-up?"
     category: logistics
     unknown_outcome: needs_provider_review
@@ -862,7 +868,7 @@ decisions:
 optional:
   - "Provider acceptance of regulated or restricted materials must be confirmed; never imply paint, batteries, refrigerants, chemicals, or similar items are automatically accepted."
 provider_review:
-  - "Volume, dimensions, weight, access, disposal eligibility, and any special handling."
+  - "Scan coverage, volume, dimensions, weight, access, disposal eligibility, and any special handling."
 ```
 
 ## Landscaping

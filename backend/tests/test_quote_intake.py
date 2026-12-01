@@ -691,6 +691,18 @@ def test_rubric_edit_changes_new_snapshot_not_existing(monkeypatch):
     assert 'Walls only' in old['rubric']['services'][0]['decisions'][0]['question']
 
 
+def test_junk_removal_confirms_scan_coverage_without_reasking_item_scope():
+    service = rubrics.current_snapshot().service('junk_removal')
+    questions = {decision.id: decision.question for decision in service.decisions}
+
+    assert questions['removal_selection'] == 'What should be removed, and what needs to stay?'
+    assert questions['scan_coverage'] == (
+        'Just to make sure the quote covers everything, is everything you want removed '
+        'included in the scan, or is there anything else that still needs to be scanned?'
+    )
+    assert service.provider_review[0].startswith('Scan coverage, volume')
+
+
 @pytest.mark.parametrize('before,after', [('id: painting','id: flooring'),('catalog_service: Painting','catalog_service: Plumbing'),
     ('when: {field: work_type, equals: replace}','when: {field: nonexistent, equals: replace}'),
     ('when: {field: work_type, equals: replace}','when: "exec(evil)"'),

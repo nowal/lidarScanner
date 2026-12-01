@@ -1644,7 +1644,8 @@ def _build_directives(
         "3D model, the photos and the measurements, and providers price from "
         "those plus what they have told you. If something was not measured, "
         "say what the scan did capture; never that someone has to come and "
-        "look.",
+        "look." if state.home_id else
+        "- No scan is attached. Never suggest a scan or its measurements already exist.",
         # The handoff agreed on the Oct 9 call: a rough range and "this gets
         # done for you" beat another question.
         "- WHEN A MEASUREMENT OR DETAIL IS MISSING: say so in a clause, give "
@@ -1658,8 +1659,20 @@ def _build_directives(
             "the 3D model themselves; mention it once, as an option, never as "
             "something they must do."
             if settings.model_measure_tool_available else ""
-        ),
+        ) if state.home_id else
+        "- Discuss the project naturally. A scan is needed before sending a quote request.",
     ]
+    if g.reasons.get("initial_scan_needed"):
+        lines.append(
+            "- NO SCAN HAS BEEN MADE for this conversation. Do not claim you can see "
+            "a scan or already have its measurements. The homeowner can discuss the "
+            "project freely first. When they want a quote or are ready to send a "
+            "request, explain warmly that a scan of the relevant space is needed "
+            "before the request can be sent, so providers can review the project. "
+            "Invite them to start when ready, without pressuring them or implying "
+            "the request has been submitted. Do not promise a firm price or that "
+            "a site visit will never be needed."
+        )
     if state.slots.homeowner_measurements:
         lines.append(
             "- MEASUREMENTS THEY GAVE YOU, in their words: "
@@ -1697,7 +1710,7 @@ def _build_directives(
             "it yet; you can now. Begin this reply by saying so in one short "
             "clause and naming what it is from the lines above, then answer them."
         )
-    elif not scan_visible and not opening:
+    elif state.home_id and not scan_visible and not opening:
         lines.append(
             "- YOU STILL CANNOT SEE THIS SCAN: its photos and layout have not "
             "reached you. If it comes up, say so plainly and that you will have "
@@ -1854,7 +1867,7 @@ def _build_directives(
                 "anything else. Do NOT suggest capturing, adding, or updating "
                 "any other room or area, and do not ask again."
             )
-    else:
+    elif not g.reasons.get("initial_scan_needed"):
         lines.append(
             "- HARD RULE: the home model is still being prepared "
             f"(state: {state.scan.state}). Do NOT suggest capturing, adding, "
@@ -2267,6 +2280,11 @@ def _build_directives(
                 "have no access to their reviews. Providers JSON: "
                 + json.dumps(quotes_on_file, ensure_ascii=True)
             )
+    elif not state.home_id:
+        lines.append(
+            "- Do not claim a request was sent or direct the homeowner to a "
+            "confirmation card. They need to scan the relevant space before sending."
+        )
     elif state.client_flow_aware:
         base = (
             "- NEVER claim a quote request has been submitted, sent, or is on "
@@ -2306,7 +2324,7 @@ def _build_directives(
         readable = {
             "projectType": "the project",
             "scopeOptions": "what the work itself covers (parts of the job, not which rooms)",
-            "zip": "their zip", "contact": "an email or phone",
+            "zip": "their zip", "contact": "an email or phone", "scan": "a scan of the project space",
         }
         lines.append(
             "- The request card is NOT shown to the homeowner yet — still "

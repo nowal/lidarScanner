@@ -61,6 +61,7 @@ def auth_headers():
 def _sensitive_state(thread_id: str = "t-priv") -> FlowState:
     return FlowState(
         thread_id=thread_id,
+        home_id="25d800a5-d2ba-4ec0-9dd2-7509a7d28ec9",
         homeowner_id="9f0e9114-1111-2222-3333-444455556666",
         homeowner_auth_sub="auth-sub-abc",
         opening_delivered=True,
@@ -216,6 +217,14 @@ def _stub_generate(content: str):
 
 @pytest.mark.asyncio
 async def test_ops_upload_is_idempotent_and_validates_prices(monkeypatch):
+    from app import flow_api
+    from app.flow import scan_uploads
+    from test_quote_media import REV, index
+    async def owner(*args): return "9f0e9114-1111-2222-3333-444455556666"
+    upload = {"ownerId": await owner(), "revision": REV, "publishedIndex": index()}
+    async def transition(*args, **kwargs): return upload
+    monkeypatch.setattr(flow_api, "_scan_upload_owner", owner)
+    monkeypatch.setattr(scan_uploads, "transition", transition)
     monkeypatch.setattr(settings, "ops_token", "ops-secret", raising=False)
     ops_headers = {"Authorization": "Bearer ops-secret"}
     state = _sensitive_state("t-ops")
@@ -285,6 +294,14 @@ async def test_ops_upload_is_idempotent_and_validates_prices(monkeypatch):
 async def test_quote_request_bound_to_homeowner(monkeypatch):
     """A record attributed to a signed-in homeowner cannot be read — or have
     its §12 address release triggered — with the shared service token alone."""
+    from app import flow_api
+    from app.flow import scan_uploads
+    from test_quote_media import REV, index
+    async def owner(*args): return "9f0e9114-1111-2222-3333-444455556666"
+    upload = {"ownerId": await owner(), "revision": REV, "publishedIndex": index()}
+    async def transition(*args, **kwargs): return upload
+    monkeypatch.setattr(flow_api, "_scan_upload_owner", owner)
+    monkeypatch.setattr(scan_uploads, "transition", transition)
     state = _sensitive_state("t-bind")  # homeowner_id set
     await flow_runtime.persist_flow_state(state)
     token = encode_flow_token(state)

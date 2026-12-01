@@ -159,6 +159,9 @@ class FlowEngine:
     def evaluate_gates(self, state: FlowState, user_message: str | None) -> GateDecision:
         g = GateDecision()
         slots = state.slots
+        if (not state.home_id and not state.scan.scan_id and not state.scan.job_id
+                and state.scan.state in (ScanProcessingState.UNKNOWN, ScanProcessingState.IDLE)):
+            g.reasons["initial_scan_needed"] = "No scan is attached yet."
 
         # --- SOW §3 hard constraint -------------------------------------
         # Scope never widens this: it only narrows what an OPEN gate allows.
@@ -300,6 +303,7 @@ class FlowEngine:
             and slots.scope_options
             and slots.zip is not None
             and has_contact
+            and state.home_id
         )
         if not g.can_submit_quote_request:
             missing = self.missing_submission_slots(state)
@@ -345,6 +349,8 @@ class FlowEngine:
             contact_ok = bool(state.has_identity or slots.contact_captured)
         if not contact_ok:
             missing.append("contact")
+        if not state.home_id:
+            missing.append("scan")
         return missing
 
     # ------------------------------------------------------------ turn plan
