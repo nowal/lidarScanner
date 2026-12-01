@@ -48,8 +48,10 @@ logger = logging.getLogger("lidarai.api")
 
 from .armor import MaxBodyMiddleware, RateLimitMiddleware
 from .metrics import RequestMetricsMiddleware
+from .quote_intake.timing import QuoteIntakeTimingMiddleware
 
 app = FastAPI(title="LidarAI Processor", version="1.0.0")
+app.add_middleware(QuoteIntakeTimingMiddleware)
 app.add_middleware(RequestMetricsMiddleware)
 # Outermost of the three: a refused request costs no work downstream, and
 # an oversized body is refused before anything reads it.
@@ -82,6 +84,8 @@ def require_token(
 app.include_router(flow_router)
 from .quote_intake.api import router as quote_intake_router
 app.include_router(quote_intake_router)
+from .account_deletion import router as account_deletion_router
+app.include_router(account_deletion_router)
 from .quote_media_api import router as quote_media_router
 app.include_router(quote_media_router, prefix=settings.api_prefix)
 if demo_router is not None:

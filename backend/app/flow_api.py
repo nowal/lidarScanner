@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field, field_validator
 
 from .config import settings
+from .quote_intake.timing import timed as intake_timed
 from .flow import FlowEngine
 from .flow.identity import resolve_homeowner_token
 from .flow_quotes import (
@@ -96,6 +97,7 @@ def require_ops_token(authorization: Optional[str] = Header(default=None)) -> No
         raise HTTPException(status_code=401, detail="Invalid ops token")
 
 
+@intake_timed("auth")
 async def homeowner_id_from_header(x_homeowner_token: Optional[str]) -> str | None:
     return await resolve_homeowner_token(
         x_homeowner_token,
@@ -205,15 +207,16 @@ async def submit_direct_quote_request(body: DirectQuoteSubmission,
         metadata = published.get('upload') or {}
         if not upload or upload.get('ownerId') != owner:
             raise HTTPException(403, 'This scan belongs to another homeowner')
+        from .flow.walkthroughs import ready as media_ready
         if (upload.get('revision') != str(body.revision) or metadata.get('revision') != str(body.revision)
-                or not metadata.get('modelsReady')):
+                or not media_ready(published)):
             raise HTTPException(409, 'Your latest scan is still uploading. Please wait and try again.')
         index = HomeIndex.from_json(published)
         keys = set(body.roomKeys)
         rooms = [r for r in index.rooms if not keys or r.key in keys]
         if keys and keys != {r.key for r in rooms}:
             raise HTTPException(422, 'An explicitly selected area is not in this scan.')
-        measurements = _measurements_from_context(body.homeContext) if not keys else {}
+        measurements = _measurements_from_context(body.homeContext) if not keys and index.media_type != 'walkthrough' else {}
         # Scope comes from this submission only, never a conversation's active room.
         measurements['rooms'] = []
         for room in rooms:
@@ -231,6 +234,8 @@ async def submit_direct_quote_request(body: DirectQuoteSubmission,
             if total or keys:
                 measurements[key] = round(total, 1)
         measurements['windowOpenings'] = [opening for r in measurements['rooms'] for opening in r['windowOpenings']]
+        if index.media_type == 'walkthrough':
+            measurements = {}
         record = QuoteRequestRecord(id=request_id, createdAt=now_utc().isoformat(),
             threadId=f'direct_{body.submissionId}', homeownerId=owner, homeId=home_id,
             zip=body.zip, synopsis=body.description, submissionMode='direct',
@@ -303,8 +308,7 @@ async def submit_quote_request(
                 },
             )
 
-    # A home ID or client-reported measurements alone do not establish that
-    # there is an owned, complete scan to send to providers.
+    # A home ID alone does not establish an owned, complete capture.
     owner = await _scan_upload_owner(state.home_id, x_homeowner_token)
     from .flow import scan_uploads
     upload = await scan_uploads.transition(state.home_id, "read")
@@ -312,7 +316,8 @@ async def submit_quote_request(
     metadata = published.get("upload") or {}
     if not upload or upload.get("ownerId") != owner:
         raise HTTPException(403, "This scan belongs to another homeowner")
-    if (not metadata.get("modelsReady") or not metadata.get("revision")
+    from .flow.walkthroughs import ready as media_ready
+    if (not media_ready(published) or not metadata.get("revision")
             or metadata.get("revision") != upload.get("revision")):
         return JSONResponse(status_code=409, content={
             "schemaVersion": SCHEMA_VERSION, "error": "scan_upload_pending",
@@ -1192,6 +1197,26 @@ async def ops_entry_submit(request_id: str, body: OpsEntrySubmission) -> JSONRes
     return JSONResponse({"schemaVersion": SCHEMA_VERSION, "status": record.status, "quoteId": quote.id})
 
 
+class WalkthroughUpload(BaseModel):
+    revision: UUID
+    generation: int = Field(gt=0)
+    bucket: Literal['metashape-exports'] = 'metashape-exports'
+    objectPath: str = Field(min_length=1, max_length=500)
+    bytes: int = Field(gt=0)
+    mimeType: Literal['video/quicktime', 'video/mp4']
+    durationSeconds: float = Field(gt=0, allow_inf_nan=False)
+
+
+@router.post('/ai/homes/{home_id}/uploads/walkthrough', dependencies=[Depends(require_token)])
+async def upload_walkthrough(home_id: str, body: WalkthroughUpload,
+                             x_homeowner_token: Optional[str] = Header(default=None)):
+    from .flow import walkthroughs, supabase_store
+    owner = await _scan_upload_owner(home_id, x_homeowner_token)
+    if not supabase_store.enabled():
+        raise HTTPException(503, 'Video upload storage is unavailable')
+    return await walkthroughs.publish(home_id, body, owner)
+
+
 # Staged on-device uploads. Legacy /ingest remains available to old builds;
 # these routes require a verified Supabase guest/account and its upload row.
 class ScanContextUpload(HomeIngestRequest):
@@ -1243,6 +1268,7 @@ async def compressed_home_status(home_id: str, revision: str,
     return JSONResponse(model_archive.status(state))
 
 
+@intake_timed("ownership")
 async def _scan_upload_owner(home_id: str, token: str | None) -> str:
     from .flow import home_registry, supabase_store
 
@@ -1255,6 +1281,17 @@ async def _scan_upload_owner(home_id: str, token: str | None) -> str:
     if not homeowner or not homeowner.get("id"):
         raise HTTPException(status_code=403, detail="No homeowner profile for this session")
     owner = str(homeowner["id"]).lower()
+    if supabase_store.enabled():
+        try:
+            registered_owner = await supabase_store.registered_scan_owner(home_id)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Could not verify scan ownership") from exc
+        if registered_owner:
+            if registered_owner != owner:
+                raise HTTPException(status_code=403, detail="This scan belongs to another homeowner")
+            # Authorization needs the owner, not a hydrated scan index. Quote
+            # submission separately checks upload readiness and pinned revisions.
+            return owner
     index = await home_registry.load_index_async(home_id)
     if index and index.upload.get("ownerId"):
         if index.upload["ownerId"] != owner:
@@ -1266,8 +1303,15 @@ async def _scan_upload_owner(home_id: str, token: str | None) -> str:
             owners = await supabase_store.scan_upload_owners(home_id)
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Could not verify scan ownership") from exc
+        if not owners:
+            # The phone opens intake while its first scan upload is still in
+            # progress. No record is not proof of a foreign owner; keep access
+            # denied, but distinguish this recoverable prerequisite from 403.
+            raise HTTPException(status_code=409, detail={
+                "code": "scan_ownership_pending", "retryable": True,
+                "message": "The scan upload has not registered ownership yet."})
         if owners != {owner}:
-            raise HTTPException(status_code=403, detail="This scan has no matching upload ownership record")
+            raise HTTPException(status_code=403, detail="This scan belongs to another homeowner")
     return owner
 
 
