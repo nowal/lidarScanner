@@ -17,7 +17,7 @@ Adding a service here does not automatically add it to provider routing. A non-n
 ## Common rules
 
 ```yaml
-rubric_version: quote-intake-v1.18
+rubric_version: quote-intake-v1.19
 common:
   required:
     - id: desired_outcome
@@ -837,7 +837,7 @@ decisions:
     defer: []
   - id: scan_coverage
     priority: 2
-    question: "Just to make sure the quote covers everything, is everything you want removed included in the scan, or is there anything else that still needs to be scanned?"
+    question: "To help the provider quote accurately, does your scan or walkthrough include everything you want removed, or are there other items or areas to capture?"
     category: scope
     unknown_outcome: needs_provider_review
     defer: [unknown]

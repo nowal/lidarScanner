@@ -696,10 +696,9 @@ def test_junk_removal_confirms_scan_coverage_without_reasking_item_scope():
     questions = {decision.id: decision.question for decision in service.decisions}
 
     assert questions['removal_selection'] == 'What should be removed, and what needs to stay?'
-    assert questions['scan_coverage'] == (
-        'Just to make sure the quote covers everything, is everything you want removed '
-        'included in the scan, or is there anything else that still needs to be scanned?'
-    )
+    assert 'scan or walkthrough' in questions['scan_coverage']
+    assert 'everything you want removed' in questions['scan_coverage']
+    assert 'other items or areas to capture' in questions['scan_coverage']
     assert service.provider_review[0].startswith('Scan coverage, volume')
 
 
