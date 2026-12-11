@@ -33,6 +33,7 @@ def isolated_rate_limits(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_live_services(monkeypatch):
+    monkeypatch.setenv('CUSTOMER_IO_DELIVERY_MODE', 'off')
     # Inbound auth is env-dependent too: a developer .env with
     # LIDARAI_AUTH_TOKEN set made 18 tests 401 while CI (no .env) was green.
     # Tests that exercise auth set their own token.

@@ -86,6 +86,8 @@ from .quote_intake.api import router as quote_intake_router
 app.include_router(quote_intake_router)
 from .account_deletion import router as account_deletion_router
 app.include_router(account_deletion_router)
+from .product_analytics import router as analytics_router
+app.include_router(analytics_router)
 from .quote_media_api import router as quote_media_router
 app.include_router(quote_media_router, prefix=settings.api_prefix)
 if demo_router is not None:
@@ -172,6 +174,24 @@ async def health() -> HealthResponse:
 _ops_reply_task = None
 _ops_email_task = None
 _acceptance_email_task = None
+_analytics_task = None
+
+
+@app.on_event("startup")
+async def _start_analytics_worker() -> None:
+    global _analytics_task
+    from .product_analytics import run_worker
+    _analytics_task = asyncio.create_task(run_worker())
+
+
+@app.on_event("shutdown")
+async def _stop_analytics_worker() -> None:
+    if _analytics_task:
+        _analytics_task.cancel()
+        try:
+            await _analytics_task
+        except asyncio.CancelledError:
+            pass
 
 
 @app.on_event("startup")

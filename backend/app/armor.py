@@ -148,7 +148,7 @@ _identity_window = SlidingWindow()
 _address_window = SlidingWindow()
 
 # Endpoints worth protecting: they cost a model call or a durable write.
-_LIMITED_SUFFIXES = ("/ai/home-chat", "/ai/home-chat/opening", "/ai/home-chat/scan-update", "/ai/quote-requests", "/ai/quote-intake/turn", "/ai/quote-intake/submit")
+_LIMITED_SUFFIXES = ("/analytics/events", "/ai/home-chat", "/ai/home-chat/opening", "/ai/home-chat/scan-update", "/ai/quote-requests", "/ai/quote-intake/turn", "/ai/quote-intake/submit")
 
 
 def _identity_key(request: Request) -> str | None:
@@ -185,6 +185,8 @@ class MaxBodyMiddleware(BaseHTTPMiddleware):
         limit = (settings.quote_intake_max_request_bytes
                  if request.url.path == settings.api_prefix + '/ai/quote-intake/turn'
                  else settings.max_request_bytes)
+        if request.url.path == settings.api_prefix + '/analytics/events':
+            limit = 262144
         if declared and declared.isdigit() and int(declared) > limit:
             logger.warning("Body of %s bytes refused on %s", declared, request.url.path)
             return JSONResponse(status_code=413, content={"detail": "Request body too large"})

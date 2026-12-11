@@ -99,6 +99,11 @@ def _remove_local_data(manifest):
 async def delete_account(user: str, token: str, client: httpx.AsyncClient):
     lock = _locks.setdefault(user, asyncio.Lock())
     async with lock:
+        # Block fresh analytics exports and durably queue removal from Customer.io
+        # before deleting canonical identity. The worker retries independently.
+        from .product_analytics import rpc
+        if not await rpc('analytics_delete_account', {'p_user': user}):
+            raise HTTPException(503, 'Account cleanup is finishing. Please retry shortly.')
         previous = None
         # Re-query the first batch after each removal: an offset would skip
         # files as the result set shrinks. Fail closed on a no-op deletion.

@@ -1,0 +1,133 @@
+from datetime import datetime, timezone, timedelta
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from app import product_analytics as analytics
+from app.main import app
+from app.config import settings
+
+
+def event(**changes):
+    return dict(id=str(uuid4()), name='scan_completed', occurred_at=datetime.now(timezone.utc).isoformat(),
+                properties={'capture_mode': 'walkthrough'}, **changes)
+
+
+@pytest.mark.parametrize('properties', [{'email': 'person@example.com'}, {'message': 'private chat'},
+    {'project_id': 'street address'}, {'source': 'https://page.test?email=private@example.com'}])
+def test_private_payloads_rejected(properties):
+    payload = event(); payload['properties'] = properties
+    with pytest.raises(ValidationError): analytics.Event(**payload)
+
+
+def test_client_cannot_forge_authoritative_outcomes_or_user_identity():
+    payload = event(); payload['name'] = 'quote_requested'
+    with pytest.raises(ValidationError): analytics.Event(**payload)
+    payload = event(); payload['auth_user_id'] = str(uuid4())
+    with pytest.raises(ValidationError): analytics.Event(**payload)
+
+
+@pytest.mark.parametrize('timestamp', [datetime.now(),datetime.now(timezone.utc)-timedelta(days=31),datetime.now(timezone.utc)+timedelta(hours=1)])
+def test_event_age_is_bounded(timestamp):
+    payload=event(); payload['occurred_at']=timestamp
+    with pytest.raises(ValidationError): analytics.Event(**payload)
+
+
+def test_deduplication_ulid_is_stable_and_timestamped():
+    value='a22bb56c-17f4-44e9-9fd0-c44cc088062c'
+    one=analytics.event_ulid(value,'2026-12-11T15:00:00Z')
+    assert len(one)==26 and one==analytics.event_ulid(value,'2026-12-11T15:00:00+00:00')
+    assert one!=analytics.event_ulid(str(uuid4()),'2026-12-11T15:00:00Z')
+
+
+@pytest.mark.asyncio
+async def test_acceptance_uses_verified_identity_and_receipts(monkeypatch):
+    monkeypatch.setattr(settings,'supabase_url','https://test.invalid')
+    monkeypatch.setattr(settings,'supabase_service_role_key','test-only')
+    owner=str(uuid4()); payload=event(); calls=[]
+    async def verify(token):
+        assert token=='session-proof'
+        return {'id':owner,'is_anonymous':True}
+    async def rpc(name,body):
+        calls.append((name,body)); return [payload['id']]
+    monkeypatch.setattr(analytics,'verified_user',verify); monkeypatch.setattr(analytics,'rpc',rpc)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
+        response=await client.post('/api/v1/analytics/events',headers={'X-Homeowner-Token':'session-proof'},json={
+            'subject_id':str(uuid4()),'subject_secret':str(uuid4()),'consent':True,
+            'consent_at':datetime.now(timezone.utc).isoformat(),'events':[payload]})
+    assert response.status_code==202
+    assert response.json()['accepted']==[payload['id']]
+    assert calls[0][1]['p_user']==owner
+    assert len(calls[0][1]['p_secret_hash'])==64
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_campaign_contact_is_never_selected(monkeypatch):
+    monkeypatch.setenv('CUSTOMER_IO_APP_API_KEY','test-only')
+    def respond(request):
+        return httpx.Response(200,json={'results':[{'cio_id':'a'},{'cio_id':'b'}]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError,match='ambiguous'):
+            await analytics.CustomerIO(client).find('internal@example.invalid')
+
+
+@pytest.mark.asyncio
+async def test_existing_contact_keeps_original_identifiers_and_suppression(monkeypatch):
+    monkeypatch.setenv('CUSTOMER_IO_APP_API_KEY','test-only')
+    requests=[]
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200,json={'results':[{'id':'provider-referral:original','cio_id':'stable-cio'}]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        cio=analytics.CustomerIO(client)
+        result=await cio.identify(str(uuid4()),str(uuid4()),'internal@example.invalid',None)
+    assert result=='stable-cio'
+    assert [r.method for r in requests]==['GET'],'reserve mapping before any profile mutation'
+
+
+@pytest.mark.asyncio
+async def test_worker_off_is_noop(monkeypatch):
+    monkeypatch.setenv('CUSTOMER_IO_DELIVERY_MODE','off')
+    async def fail(*args): pytest.fail('Worker off must not touch network')
+    monkeypatch.setattr(analytics,'rpc',fail)
+    assert await analytics.drain_once()==0
+
+
+@pytest.mark.asyncio
+async def test_admin_lookup_requires_ops_authorization():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
+        result=await client.get('/api/v1/ops/analytics/users/'+str(uuid4())+'/conversations')
+    assert result.status_code==503 # Disabled without an ops secret, never public.
+
+
+@pytest.mark.asyncio
+async def test_admin_lookup_resolves_homeowner_id_and_rejects_other_owner(monkeypatch):
+    user,homeowner,thread=str(uuid4()),str(uuid4()),str(uuid4())
+    async def profile(owner):
+        assert owner==user; return {'id':homeowner}
+    monkeypatch.setattr(analytics.supabase_store,'resolve_homeowner',profile)
+    requests=[]
+    def respond(request):
+        requests.append(request)
+        if request.url.path.endswith('quote_intakes'):
+            assert request.url.params['owner_id']=='eq.'+homeowner
+        return httpx.Response(200,json=[])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond),base_url='https://db.invalid') as client:
+        monkeypatch.setattr(analytics.supabase_store,'_rest',lambda:client)
+        with pytest.raises(HTTPException) as error:
+            await analytics.conversation(analytics.UUID(user),thread,analytics.Response())
+    assert error.value.status_code==404
+
+@pytest.mark.asyncio
+async def test_deletion_waits_for_analytics_receipt_before_deleting_data(monkeypatch):
+    from app import account_deletion
+    async def rpc(name, body):
+        assert name=='analytics_delete_account'; return False
+    monkeypatch.setattr(analytics,'rpc',rpc)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail('No destructive requests before receipt'))) as client:
+        with pytest.raises(HTTPException) as error:
+            await account_deletion.delete_account(str(uuid4()),'test-only',client)
+    assert error.value.status_code==503

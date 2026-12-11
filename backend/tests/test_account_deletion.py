@@ -13,6 +13,11 @@ from app.main import app
 
 @pytest.fixture
 def service(monkeypatch, tmp_path):
+    from app import product_analytics
+    async def analytics_receipt(name, body):
+        assert name == 'analytics_delete_account'
+        return True
+    monkeypatch.setattr(product_analytics, 'rpc', analytics_receipt)
     monkeypatch.setattr(settings, 'supabase_url', 'https://supabase.invalid')
     monkeypatch.setattr(settings, 'supabase_service_role_key', 'server-secret')
     monkeypatch.setattr(settings, 'storage_dir', str(tmp_path))
