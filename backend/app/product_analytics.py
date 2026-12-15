@@ -83,6 +83,7 @@ class Batch(BaseModel):
     subject_secret: UUID
     consent: bool
     consent_at: datetime
+    totals_only: bool = False
     events: list[Event] = Field(default_factory=list, max_length=50)
 
     @field_validator('consent_at')
@@ -113,24 +114,48 @@ async def verified_user(token: str | None) -> dict | None:
     return user
 
 
-@router.post('/analytics/events', status_code=202)
-async def collect(batch: Batch, x_homeowner_token: str | None = Header(default=None)):
+@router.get('/analytics/preference')
+async def preference(response: Response, x_homeowner_token: str | None = Header(default=None)):
+    """Read only the current session's choice. No subject or guest is created."""
+    response.headers['Cache-Control'] = 'no-store'
+    if not x_homeowner_token:
+        raise HTTPException(401, 'Sign in required')
     if not supabase_store.enabled():
         raise HTTPException(503, 'Analytics unavailable')
     try:
         user = await verified_user(x_homeowner_token)
-        accepted = await rpc('analytics_accept', {
+        result = await supabase_store._rest().get('/analytics_people', params={
+            'auth_user_id': 'eq.' + user['id'], 'deleting': 'eq.false',
+            'select': 'consent,totals_only,consent_updated_at', 'limit': '1'})
+        result.raise_for_status()
+        rows = result.json()
+        return {'preference': rows[0] if rows else None}
+    except httpx.HTTPError as error:
+        raise HTTPException(503, 'Analytics unavailable') from error
+
+
+@router.post('/analytics/events', status_code=202)
+async def collect(batch: Batch, x_homeowner_token: str | None = Header(default=None)):
+    if (batch.totals_only and batch.consent) or (not batch.consent and batch.events):
+        raise HTTPException(422, 'Totals do not accept event data')
+    if not supabase_store.enabled():
+        raise HTTPException(503, 'Analytics unavailable')
+    try:
+        user = await verified_user(x_homeowner_token)
+        receipt = await rpc('analytics_accept_v2', {
             'p_subject': str(batch.subject_id),
             'p_secret_hash': hashlib.sha256(str(batch.subject_secret).encode()).hexdigest(),
             'p_user': user['id'] if user else None,
             'p_consent': batch.consent,
+            'p_totals_only': batch.totals_only,
             'p_consent_at': batch.consent_at.isoformat(),
             'p_events': [e.model_dump(mode='json') for e in batch.events],
         })
-        if user and batch.consent and not user.get('is_anonymous') and user.get('email_confirmed_at'):
+        if (user and batch.consent and receipt['preference']['consent']
+                and not user.get('is_anonymous') and user.get('email_confirmed_at')):
             await rpc('analytics_confirm_account', {'p_user': user['id'], 'p_created': user['created_at'],
                                                   'p_confirmed': user['email_confirmed_at']})
-        return {'accepted': accepted, 'delivery': 'queued'}
+        return {**receipt, 'delivery': 'queued'}
     except httpx.HTTPStatusError as error:
         # DB error bodies can contain SQL/identifiers: never return or log them.
         if error.response.status_code == 409 or '23505' in error.response.text or 'subject ownership' in error.response.text:
