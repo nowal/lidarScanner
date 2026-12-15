@@ -20,6 +20,21 @@ The public policy describes service totals separately from optional app events. 
 
 Run `node tests/analytics/service_design_metrics.test.mjs` from the backend folder with `PGLITE_PATH` set to a test-only PGlite installation. To remove only the report, drop the view `analytics_private.service_design_metrics`. It has no writes, triggers or dependencies from the app.
 
+## App analytics settings — December 15, 2026
+
+The revised mobile draft exposes **Disable app analytics** in Manage Account and in Home options → Privacy for guests. It adds no prompt during launch, signup or capture. The Dec 11 signed build predates these controls. For a new installation, the existing internal service totals apply and individual activity sharing is off.
+
+| Choice | Internal service totals | Optional events / Customer.io |
+| --- | --- | --- |
+| No saved preference | Included | Off |
+| Disable app analytics on | Excluded after sync | Off |
+| Disable app analytics switched back off | Included after sync | Off |
+| Share app activity explicitly enabled | Included | On after consent, export only after account verification |
+
+The service checks a live homeowner token on `GET /api/v1/analytics/preference`. This read never creates a guest or a profile. The event collector accepts `totals_only` for preference changes without events. A true value requires false consent. Omission preserves existing consent semantics. It returns the effective preference alongside the receipt. Only the service role can call `analytics_accept_v2`. At matching timestamps, off wins over totals, then sharing. Disabled activity cannot be resurrected by a late batch. Before a guest has a session, the app remembers the choice and sends it again on binding. A signed-out device retains an unacknowledged withdrawal only for the same account’s next login. Keep separate email suppression and subscription preferences intact.
+
+The report recalculates from stored operations. Disabling excludes that account’s existing rows, and restoring totals includes retained operations again. No service records are erased. Withdrawal stops new collection on the device immediately. Server changes apply when synced. Previously delivered activity requires a separate deletion request.
+
 ## Architecture and identity
 
 `POST /api/v1/analytics/events` accepts bounded, consented events into a Supabase transactional outbox. A random subject UUID plus a separately generated secret proves continuity of one installation/browser; only a live Supabase `/auth/v1/user` verification can attach an auth user. URL parameters never identify a person. The subject can bind from anonymous to one user, never between users. A different account or logout rotates the client subject and drops pending local history. Guest-to-registered upgrades retain the same Supabase UUID.
@@ -58,7 +73,7 @@ Consent is explicit and off by default. Account choices have timestamps; stale d
 
 ## Configuration and operation
 
-Existing Render processor: `lidarai-processor`, service `srv-d8oqeksm0tmc73d1vdl0`, repository main. No new paid service or unrelated branch is required. Database: TakeShapeApp `pxnbfdsyuzweevkvremi`. Four service-only migrations define the queue, delivery fences, summary and consent ordering. RLS is enabled with no public-client grants. Advisor additions are informational no-policy findings, intentional for service-only tables; existing unrelated warnings are unchanged.
+Existing Render processor: `lidarai-processor`, service `srv-d8oqeksm0tmc73d1vdl0`, repository main. No new paid service or unrelated branch is required. Database: TakeShapeApp `pxnbfdsyuzweevkvremi`. Service-only migrations define the queue, delivery fences, summary and consent ordering. RLS is enabled with no public-client grants. Advisor additions are informational no-policy findings, intentional for service-only tables; existing unrelated warnings are unchanged.
 
 Server secrets: `CUSTOMER_IO_SITE_ID`, `CUSTOMER_IO_TRACK_API_KEY`, `CUSTOMER_IO_APP_API_KEY`; `CUSTOMER_IO_REGION=us|eu`. Never put these in an app or browser. `CUSTOMER_IO_DELIVERY_MODE=off|internal|live` defaults off. Internal mode exports only verified emails in `CUSTOMER_IO_TEST_EMAILS` (comma separated). Configuration uses the existing Render service env store; values omitted from repository configuration remain there. A saved change becomes active on the next deployment.
 

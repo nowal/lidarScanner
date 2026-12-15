@@ -8,14 +8,17 @@ const db = new PGlite();
 await db.exec(`
 create role anon; create role authenticated; create role service_role bypassrls;
 create schema auth;
-create table auth.users(id uuid primary key);
-create table public.homeowners(id uuid primary key,auth_user_id uuid references auth.users);
+create table auth.users(id uuid primary key,email_confirmed_at timestamptz);
+create table public.homeowners(id uuid primary key,auth_user_id uuid references auth.users,created_at timestamptz default now());
 create table public.flow_journal(id uuid primary key,thread_id text,homeowner_id uuid,kind text,created_at timestamptz default now());
 create table public.flow_quote_requests(id text primary key,thread_id text,homeowner_id uuid,status text,created_at timestamptz default now());
-create table public.quote_intakes(id uuid primary key,home_id uuid,owner_id uuid,state jsonb,created_at timestamptz default now());
+create table public.quote_intakes(id uuid primary key,home_id uuid,owner_id uuid,state jsonb,created_at timestamptz default now(),request_id text);
+create table public.flow_quote_acceptances(request_id text);
+create table public.scan_upload_heads(home_id uuid, owner_id uuid, current_revision uuid, published_index jsonb);
 create table public.home_assets(id uuid primary key,homeowner_id uuid,asset_type text,metadata_json jsonb,created_at timestamptz default now());
 `);
-for (const file of ['20261211155349_customerio_product_analytics.sql','20261211160654_customerio_delivery_fences.sql','20261211161058_customerio_funnel_summary.sql','20261211161735_customerio_consent_order.sql']) {
+for (const file of ['20261211155349_customerio_product_analytics.sql','20261211160654_customerio_delivery_fences.sql','20261211161058_customerio_funnel_summary.sql','20261211161735_customerio_consent_order.sql',
+    '20261215020438_service_design_metrics.sql','20261215143043_app_analytics_settings.sql']) {
  await db.exec(await readFile(new URL('../../supabase/migrations/'+file, import.meta.url),'utf8'));
 }
 const user='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
@@ -75,10 +78,41 @@ assert.equal((await db.query('select name from analytics_outbox')).rows[0].name,
 await db.query('delete from homeowners where id=$1',[homeowner]);
 await db.query('delete from auth.users where id=$1',[user]);
 assert.equal((await db.query('select name from analytics_outbox')).rows[0].name,'account_deleted','external deletion survives auth deletion');
+// A guest can opt out before signup. A later account sign-in and an older
+// second device must both respect the withdrawal. Re-enabling totals is separate.
+const now = Date.now();
+const setChoice = async (subject, owner, choice, offset, events=[]) => (await db.query(
+  'select public.analytics_accept_v2($1,$2,$3,$4,$5,$6,$7) as receipt',
+  [subject,'a'.repeat(64),owner,choice==='share',new Date(now+offset).toISOString(),JSON.stringify(events),choice==='totals']
+)).rows[0].receipt;
+const countProfiles = async () => (await db.query(
+  "select last_30_days from analytics_private.service_design_metrics where metric='homeowner_profiles'"
+)).rows[0].last_30_days;
+await db.query("insert into homeowners values ($1,$2,now()-interval '1 day')",[homeowner,other]);
+assert.equal(await countProfiles(),1);
+await setChoice(home,null,'off',-2000);
+assert.equal((await setChoice(home,null,'share',-3000,[event])).preference.consent,false);
+await setChoice(home,other,'off',-2000);
+assert.equal(await countProfiles(),0);
+assert.equal((await setChoice(conversation,other,'share',-2100,[event])).preference.consent,false);
+assert.equal((await setChoice(conversation,other,'totals',-2000)).preference.totals_only,false);
+const totals = await setChoice(home,other,'totals',-1000);
+assert.equal(totals.preference.consent,false);
+assert.equal(totals.preference.totals_only,true);
+assert.equal(await countProfiles(),1);
+assert.equal((await setChoice(conversation,other,'off',-2000)).preference.totals_only,true);
+assert.equal((await db.query('select count(*)::int n from analytics_outbox')).rows[0].n,1,'only prior deletion receipt');
+await setChoice(home,other,'share',-500,[event]);
+assert.equal((await db.query('select count(*)::int n from analytics_outbox')).rows[0].n,2);
+await setChoice(conversation,other,'off',-500);
+assert.equal(await countProfiles(),0);
+assert.equal((await db.query('select count(*)::int n from analytics_outbox')).rows[0].n,1);
 await db.exec('set role anon');
+await assert.rejects(setChoice(home,other,'share',0),/permission denied/);
 await assert.rejects(db.query('select * from public.analytics_outbox'),/permission denied/);
 await assert.rejects(db.query('select analytics_claim(1)'),/permission denied/);
 await db.exec('reset role; set role authenticated');
+await assert.rejects(setChoice(home,other,'share',0),/permission denied/);
 await assert.rejects(db.query('select * from public.analytics_people'),/permission denied/);
 await assert.rejects(db.query('select analytics_delete_account($1)',[other]),/permission denied/);
 await db.exec('reset role');

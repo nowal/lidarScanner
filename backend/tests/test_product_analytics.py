@@ -52,7 +52,8 @@ async def test_acceptance_uses_verified_identity_and_receipts(monkeypatch):
         assert token=='session-proof'
         return {'id':owner,'is_anonymous':True}
     async def rpc(name,body):
-        calls.append((name,body)); return [payload['id']]
+        calls.append((name,body))
+        return {'accepted':[payload['id']], 'preference':{'consent':True}}
     monkeypatch.setattr(analytics,'verified_user',verify); monkeypatch.setattr(analytics,'rpc',rpc)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
         response=await client.post('/api/v1/analytics/events',headers={'X-Homeowner-Token':'session-proof'},json={
@@ -131,3 +132,42 @@ async def test_deletion_waits_for_analytics_receipt_before_deleting_data(monkeyp
         with pytest.raises(HTTPException) as error:
             await account_deletion.delete_account(str(uuid4()),'test-only',client)
     assert error.value.status_code==503
+
+
+@pytest.mark.asyncio
+async def test_preferences_only_use_verified_user_and_no_cache(monkeypatch):
+    monkeypatch.setattr(analytics.supabase_store, 'enabled', lambda: True)
+    owner = str(uuid4())
+    async def verify(token):
+        assert token == 'proof'
+        return {'id': owner}
+    def read(request):
+        assert request.url.params['auth_user_id'] == 'eq.' + owner
+        assert request.url.params['select'] == 'consent,totals_only,consent_updated_at'
+        return httpx.Response(200, json=[{'consent':False, 'totals_only':True}])
+    monkeypatch.setattr(analytics,'verified_user',verify)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(read),base_url='https://db.invalid') as db:
+        monkeypatch.setattr(analytics.supabase_store,'_rest',lambda:db)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
+            url = '/api/v1/analytics/preference'
+            assert (await client.get(url)).status_code == 401
+            result = await client.get(url+'?user=another', headers={'X-Homeowner-Token':'proof'})
+            assert result.json()['preference'] == {'consent':False,'totals_only':True}
+            assert result.headers['cache-control'] == 'no-store'
+
+
+@pytest.mark.asyncio
+async def test_totals_do_not_authorize_collection(monkeypatch):
+    monkeypatch.setattr(analytics.supabase_store, 'enabled', lambda: True)
+    async def rpc(name, body):
+        assert name == 'analytics_accept_v2'
+        assert body['p_totals_only'] and not body['p_consent'] and not body['p_events']
+        return {'accepted':[], 'preference':{'consent':False, 'totals_only':True}}
+    monkeypatch.setattr(analytics,'rpc',rpc)
+    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), totals_only=True,
+                consent=False, consent_at=datetime.now(timezone.utc).isoformat())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
+        url = '/api/v1/analytics/events'
+        assert (await client.post(url, json=data)).status_code == 202
+        assert (await client.post(url, json=dict(data,consent=True))).status_code == 422
+        assert (await client.post(url, json=dict(data,events=[event()]))).status_code == 422
