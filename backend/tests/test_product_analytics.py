@@ -174,7 +174,7 @@ async def test_totals_do_not_authorize_collection(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_default_requires_disclosure_and_verified_owner_without_claiming_consent(monkeypatch):
+async def test_default_requires_known_ui_and_verified_owner_without_claiming_consent(monkeypatch):
     monkeypatch.setattr(analytics.supabase_store, 'enabled', lambda: True)
     user = {'id': str(uuid4()), 'is_anonymous': True, 'email': 'internal@example.invalid'}
     calls = []
@@ -197,7 +197,7 @@ async def test_default_requires_disclosure_and_verified_owner_without_claiming_c
     monkeypatch.setattr(analytics, 'verified_user', verify)
     monkeypatch.setattr(analytics.supabase_store, 'resolve_homeowner', lookup)
     monkeypatch.setattr(analytics, 'rpc', rpc)
-    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), notice_version='ios-account-v1')
+    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), notice_version='ios-account-footer-v2')
     url = '/api/v1/analytics/account'
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
         assert (await client.post(url, json=data)).status_code == 401

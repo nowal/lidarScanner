@@ -1,8 +1,8 @@
--- Account analytics after the iOS v1 disclosure. Never synthesize consent.
+-- Account analytics after homeowner authentication. Never synthesize consent.
 -- An existing preference (even totals-only) wins over every default request.
 alter table public.analytics_people add column account_default_at timestamptz;
 comment on column public.analytics_people.account_default_at is
-  'ios-account-v1 activation, not consent. Null for all explicit choices.';
+  'Account default activation, not consent. Null for all explicit choices.';
 alter table public.analytics_people add constraint analytics_distinct_basis check (
   account_default_at is null or
   (not consent and not totals_only and not deleting and consent_updated_at = 'epoch'));

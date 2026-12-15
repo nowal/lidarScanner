@@ -12,7 +12,7 @@ from app.main import app
 
 
 def guest_data():
-    return dict(guest_id=str(uuid4()), guest_secret=str(uuid4()), action='track', notice_version='ios-guest-v1',
+    return dict(guest_id=str(uuid4()), guest_secret=str(uuid4()), action='track', notice_version='ios-guest-controls-v2',
                 events=[dict(name='scan_started', id=str(uuid4()), occurred_at=datetime.now(timezone.utc).isoformat(),
                              properties={'platform':'ios', 'sequence':'1', 'capture_mode':'walkthrough'})])
 

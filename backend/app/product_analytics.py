@@ -111,7 +111,7 @@ class GuestBatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     guest_id: UUID
     guest_secret: UUID
-    notice_version: Literal['ios-guest-v1']
+    notice_version: Literal['ios-guest-v1', 'ios-guest-controls-v2']
     action: Literal['track', 'withdraw', 'link']
     events: list[Event] = Field(default_factory=list, max_length=50)
 
@@ -143,7 +143,7 @@ class AccountBatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     subject_id: UUID
     subject_secret: UUID
-    notice_version: Literal['ios-account-v1']
+    notice_version: Literal['ios-account-v1', 'ios-account-footer-v2']
     account_default_at: datetime | None = None
     events: list[Event] = Field(default_factory=list, max_length=50)
 
@@ -227,7 +227,7 @@ async def guest_activity(batch: GuestBatch, x_homeowner_token: str | None = Head
 
 @router.post('/analytics/account', status_code=202)
 async def account_activity(batch: AccountBatch, x_homeowner_token: str | None = Header(default=None)):
-    """Only an authenticated homeowner may initialize a disclosed account default."""
+    """An authenticated homeowner may initialize the account default. UI version is not consent."""
     if not x_homeowner_token:
         raise HTTPException(401, 'Sign in required')
     if batch.account_default_at is None and batch.events:
