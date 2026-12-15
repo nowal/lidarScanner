@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -39,7 +40,7 @@ PROPERTY_KEYS = {
     'project_id', 'conversation_id', 'message_id', 'capture_id', 'revision',
     'session_id', 'step', 'source', 'utm_source', 'utm_medium', 'utm_campaign',
     'campaign_id', 'action_id', 'provider_id', 'outreach_batch_id', 'destination',
-    'error_code', 'reply_kind', 'is_replay', 'schema_version',
+    'error_code', 'reply_kind', 'is_replay', 'schema_version', 'sequence',
 }
 
 
@@ -95,6 +96,48 @@ class Batch(BaseModel):
         return value
 
 
+# Pre-signup events use a separate allowlist. Even a modified client cannot
+# append an address, transcript, contact, project, account or campaign identifier.
+GUEST_NAMES = CLIENT_EVENTS - {'download_page_viewed', 'scan_link_clicked', 'app_download_clicked', 'sign_in_completed'}
+GUEST_PROPERTIES = {
+    'platform': r'ios', 'app_version': r'[0-9.]{1,24}', 'app_build': r'[0-9.]{1,16}',
+    'capture_capability': r'lidar|walkthrough|unavailable', 'capture_mode': r'lidar|walkthrough',
+    'is_replay': r'true|false', 'sequence': r'[0-9]{1,9}',
+    'step': r'welcome|newScan|shutter|scanning|progress|texturing|exploringModel|updateScan|complete|checking',
+}
+
+
+class GuestBatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    guest_id: UUID
+    guest_secret: UUID
+    notice_version: Literal['ios-guest-v1']
+    action: Literal['track', 'withdraw', 'link']
+    events: list[Event] = Field(default_factory=list, max_length=50)
+
+    @field_validator('events')
+    @classmethod
+    def validate_events(cls, events):
+        for event in events:
+            if event.name not in GUEST_NAMES or event.properties.get('platform') != 'ios':
+                raise ValueError('Unexpected guest activity')
+            for key, value in event.properties.items():
+                if key not in GUEST_PROPERTIES or not re.fullmatch(GUEST_PROPERTIES[key], str(value)):
+                    raise ValueError('Unsupported guest metadata')
+        return events
+
+
+def guest_delivery_enabled() -> bool:
+    mode = os.getenv('CUSTOMER_IO_DELIVERY_MODE', 'off')
+    return mode in {'internal', 'live'} and os.getenv('CUSTOMER_IO_GUEST_MODE', 'off') == mode
+
+
+def internal_guest_allowed(secret_hash: str) -> bool:
+    allowed = os.getenv('CUSTOMER_IO_TEST_GUEST_SHA256', '')
+    return (os.getenv('CUSTOMER_IO_DELIVERY_MODE') == 'live' or
+            (len(allowed) == 64 and hmac.compare_digest(allowed, secret_hash)))
+
+
 class AccountBatch(BaseModel):
     """An account default is distinct from an explicit choice in Batch."""
     model_config = ConfigDict(extra='forbid')
@@ -141,6 +184,43 @@ async def preference(response: Response, x_homeowner_token: str | None = Header(
         result.raise_for_status()
         rows = result.json()
         return {'preference': rows[0] if rows else None}
+    except httpx.HTTPError as error:
+        raise HTTPException(503, 'Analytics unavailable') from error
+
+
+@router.post('/analytics/guest', status_code=202)
+async def guest_activity(batch: GuestBatch, x_homeowner_token: str | None = Header(default=None)):
+    if (batch.action == 'track') != bool(batch.events):
+        raise HTTPException(422, 'Events belong only in track batches')
+    if not supabase_store.enabled():
+        raise HTTPException(503, 'Analytics unavailable')
+    proof = str(batch.guest_secret)
+    digest = hashlib.sha256(proof.encode()).hexdigest()
+    if batch.action != 'withdraw' and (not guest_delivery_enabled() or not internal_guest_allowed(digest)):
+        raise HTTPException(403, 'Guest activity unavailable')
+    owner = None
+    try:
+        if batch.action == 'link':
+            user = await verified_user(x_homeowner_token)
+            if (not user or user.get('is_anonymous') is not False or not user.get('email_confirmed_at')
+                    or not user.get('email') or not await supabase_store.resolve_homeowner(user['id'])):
+                raise HTTPException(403, 'Verified homeowner required')
+            # This receipt is set only in the account creation/guest upgrade
+            # request, never by ordinary login. No email or URL is trusted.
+            expected = hashlib.sha256(f'takeshape-signup-v1:{batch.guest_id}:{proof}'.encode()).hexdigest()
+            receipt = (user.get('user_metadata') or {}).get('takeshape_signup_receipt')
+            if not isinstance(receipt, str) or not receipt.isascii() or not hmac.compare_digest(receipt, expected):
+                raise HTTPException(409, 'Signup does not match this guest')
+            owner = user['id']
+        return await rpc('analytics_guest_v1', {
+            'p_guest': str(batch.guest_id), 'p_secret_hash': digest,
+            'p_action': batch.action, 'p_owner': owner,
+            'p_events': [e.model_dump(mode='json') for e in batch.events],
+        })
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 409 or 'ownership' in error.response.text:
+            raise HTTPException(409, 'Guest activity conflict') from error
+        raise HTTPException(503, 'Analytics unavailable') from error
     except httpx.HTTPError as error:
         raise HTTPException(503, 'Analytics unavailable') from error
 
@@ -263,6 +343,21 @@ class CustomerIO:
         })
 
 
+async def guest_alias(row) -> str:
+    if not guest_delivery_enabled():
+        raise ValueError('guest_delivery_disabled')
+    result = await supabase_store._rest().get('/analytics_guests', params={
+        'id': 'eq.' + row['guest_id'], 'withdrawn_at': 'is.null',
+        'select': 'anonymous_id,secret_hash,auth_user_id'})
+    result.raise_for_status()
+    guests = result.json()
+    if not guests or not internal_guest_allowed(guests[0]['secret_hash']):
+        raise ValueError('guest_disabled')
+    if row['name'] == 'guest_activity_link' and guests[0]['auth_user_id'] != row.get('auth_user_id'):
+        raise ValueError('guest_owner_changed')
+    return str(UUID(guests[0]['anonymous_id']))
+
+
 async def deliver_row(row, cio: CustomerIO):
     if row['name'] == 'account_deleted':
         if row['properties'].get('cio_id'):
@@ -271,6 +366,18 @@ async def deliver_row(row, cio: CustomerIO):
             except httpx.HTTPStatusError as error:
                 if error.response.status_code != 404:
                     raise
+        return
+    if row.get('guest_id') and row['name'] != 'guest_activity_link':
+        alias = await guest_alias(row)
+        if row['name'] not in GUEST_NAMES or row.get('auth_user_id'):
+            raise ValueError('invalid_guest_event')
+        await cio.request('POST', '/api/v1/events', body={
+            'anonymous_id': alias, 'name': row['name'],
+            'id': event_ulid(row['id'], row['occurred_at']),
+            'timestamp': int(datetime.fromisoformat(row['occurred_at'].replace('Z', '+00:00')).timestamp()),
+            'data': {**{k: v for k, v in row['properties'].items() if k in GUEST_PROPERTIES},
+                     'event_id': row['id']},
+        })
         return
     owner = row.get('auth_user_id')
     if not owner:
@@ -296,6 +403,9 @@ async def deliver_row(row, cio: CustomerIO):
     homeowner = await supabase_store.resolve_homeowner(owner)
     if person.get('account_default_at') and not homeowner:
         raise ValueError('awaiting_verified_account')
+    linking = row['name'] == 'guest_activity_link'
+    if linking:
+        await guest_alias(row)
     cio_id = await cio.identify(owner, homeowner['id'] if homeowner else None, user['email'], person.get('cio_id'))
     # A unique constraint prevents two backend users from attaching to one CIO profile.
     # Recheck after resolving the profile, before updating it or sending events.
@@ -314,15 +424,19 @@ async def deliver_row(row, cio: CustomerIO):
     await cio.request('PUT', '/api/v1/customers/cio_' + quote(cio_id, safe=''), body={
         'takeshape_auth_user_id': owner, 'takeshape_homeowner_id': homeowner['id'] if homeowner else None,
         'takeshape_analytics_schema': 1,
+        **({'anonymous_id': await guest_alias(row)} if linking else {}),
     })
-    await cio.send(row, cio_id)
+    if not linking:
+        await cio.send(row, cio_id)
 
 
 async def drain_once():
     if os.getenv('CUSTOMER_IO_DELIVERY_MODE', 'off') not in {'internal', 'live'}:
         return 0
     # Five bounded deliveries finish well inside the database's ten-minute lease.
-    rows = await rpc('analytics_claim', {'p_limit': 5})
+    # Bound the total work inside one lease and reserve capacity for both queues.
+    guests = await rpc('analytics_guest_claim', {'p_limit': 3}) if guest_delivery_enabled() else []
+    rows = guests + await rpc('analytics_claim', {'p_limit': 5 - len(guests)})
     async with httpx.AsyncClient(timeout=10) as client:
         cio = CustomerIO(client)
         for row in rows:

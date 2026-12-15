@@ -20,23 +20,48 @@ The public policy describes service totals separately from optional app events. 
 
 Run `node tests/analytics/service_design_metrics.test.mjs` from the backend folder with `PGLITE_PATH` set to a test-only PGlite installation. To remove only the report, drop the view `analytics_private.service_design_metrics`. It has no writes, triggers or dependencies from the app.
 
-## Draft account analytics settings — December 15, 2026
+## Draft pre-signup analytics and drop-off report — December 15, 2026
 
-This version supersedes both earlier build 28 archives. The signed-out welcome and dashboard menus have no analytics controls. A guest still contributes to the existing service totals. Guest screens and anonymous Supabase sessions do not start an individual event queue. The login, signup and password completion forms link to the privacy policy and explain default email-linked Customer.io activity and where to disable it. No new permission prompt or signup checkbox is added.
+The guest version supersedes the account-only build 28 archive. This is proposed behavior pending rollout. The linked records are pseudonymous, and can later be associated with an identifiable account. The guest screen explains this before recording, with a one-tap **Turn off analytics** action and policy link. No standalone privacy menu, signup checkbox, ATT prompt, ad identifier or fingerprint is used. Existing service totals remain independent of guest event collection.
+
+**Find departures.** In Customer.io open **Profile activity → Anonymous**. The server uses [anonymous events](https://docs.customer.io/messaging/people/anonymous/) instead of creating an extra Person for every installation. Customer.io holds unlinked events for up to 30 days. After linking, find Anonymous Data Merged in Identified or review the existing contact's activity. Exact same-person identification across installs cannot be inferred.
+
+After applying both draft migrations, run the backend's `docs/guest_dropoff.sql` in the private Supabase SQL editor. The service role, anonymous clients and signed-in clients have no read access to `analytics_private.guest_dropoff`. That report includes the random Customer.io alias, timeline, last meaningful step, capture and message milestones, attempted signup and verified signup. A linked signup is a verified backend association. Customer.io delivery can lag. No email, text, account or project identifier is included. Inactivity means 24 hours since the last event, and changes on return. An existing account login, switching devices, offline usage and expiring IDs can all appear as departures. Count random guest journeys, not installations or unique people. First open is the first observed use with the notice. Older builds and returning installations can skip the welcome screen.
+
+```sql
+select last_step, count(*) as guest_ids
+from analytics_private.guest_dropoff
+where status='inactive_24h'
+group by last_step order by guest_ids desc;
+```
+
+**Guest journey.** The client stores an independent, file-protected random ticket with up to 500 events. A guest request to `POST /api/v1/analytics/guest` carries a scoped secret over HTTPS. Only the server stores its hash and assigns the separate Customer.io anonymous ID. The guest allowlist includes version, build, capability, mode, replay flag, onboarding step and event order. No guest email, session, project, message, conversation or account identifier is exported. The event ID supports duplicate detection. The client discards expired tickets after 29 days. Guest withdrawals clear queued data and retry offline using a separate tombstone. The service removes the guest timeline on sync and rejects old retries. Unlinked events already at Customer.io can remain until expiry. Resuming starts a fresh guest ID.
+
+**Registration.** A new homeowner signup or guest upgrade adds a domain-separated hash of the device proof to Auth metadata. This is neither an email nor a consent flag. A regular login drops the guest ticket without linking. On registration the server requires the ticket proof, matching signup receipt in verified Auth, confirmed email, homeowner mapping, actual signup event and active account preference. This demonstrates continuity of a device and signup flow, not who physically held the device. Anonymous events drain before the existing account worker sends the one-use anonymous ID on the resolved Customer.io profile. No irreversible profile-to-profile merge is used. Actor changes, opt-outs and deletion interrupt the flow. A guest stopping before signup also disables the new account's analytics on that device.
+
+**Release checks.** Guest delivery is off unless `CUSTOMER_IO_GUEST_MODE` explicitly matches `CUSTOMER_IO_DELIVERY_MODE` (internal or live). Internal mode also checks the synthetic guest proof hash in `CUSTOMER_IO_TEST_GUEST_SHA256` and the account email allowlist. Review Apple 5.1.1–5.1.2 and the disclosed default with the owner before any public use. Publish accurate App Store answers and privacy pages. Verify the workspace's anonymous merge setting, test with suppressed internal QA only, and review all event and segment triggers first. [Merged events from the last 72 hours may trigger automations](https://docs.customer.io/messaging/people/anonymous/). Older events can affect segments. This code makes no campaign or subscription changes.
+
+The non-sending `tests/analytics/live_guest_receipt.py` script uses simulated Auth and database rows and a real disposable Customer.io contact. It stops on active or unknown campaigns. A December 15 check verified one first-open activity after two sends, association to the existing contact, preserved suppression and contact removal.
+
+## Account settings
+
+The login, signup and password completion forms link to the privacy policy and explain the account default. The signed-in control is under Home options → Manage Account.
 
 | Account state | Internal service totals | Individual Customer.io activity |
 | --- | --- | --- |
-| Guest, unverified account or older session with no recorded choice | Included | Off |
+| Guest after the notice | Included | Random guest ID until verified signup or expiry |
+| Guest after Turn off analytics | Included | Off |
+| Older signed-in session without an account choice | Included | Off until a disclosed login or account completion |
 | New verified homeowner sign-in or completed registration after the notice, no prior choice | Included | On after the server returns its default |
 | Previously selected totals only | Included | Off |
 | Disable app analytics on in Home options → Manage Account | Excluded after sync | Off |
 | Disable app analytics switched back off | Included after sync | On for new events |
 
-The app first posts an empty batch to `POST /api/v1/analytics/account` with `notice_version=ios-account-v1`. The server checks the live Auth token, verified email and homeowner. It returns an existing choice or initializes a default atomically. This never sets `consent=true`. An account default has a distinct server-generated `account_default_at` timestamp. Only retries with the matching timestamp are eligible. No guest subject can be adopted. An explicit choice always supersedes the default. The device discards old queued events when the basis changes, including when a second device disables and re-enables analytics between uploads.
+The app first posts an empty batch to `POST /api/v1/analytics/account` with `notice_version=ios-account-v1`. The server checks the live Auth token, verified email and homeowner. It returns an existing choice or initializes a default atomically. This never sets `consent=true`. An account default has a distinct server-generated `account_default_at` timestamp. Only retries with the matching timestamp are eligible. This endpoint never adopts a guest subject. The separate guest link verifies a matching signup. An explicit choice always supersedes the default. The device discards old queued events when the basis changes, including when a second device disables and re-enables analytics between uploads.
 
-Restoring a session on its own only reads `GET /api/v1/analytics/preference`. A confirmation link opened after the app was terminated may finish without an in-memory notice match. In that case the default waits for the next disclosed login or password completion. The regular `POST /api/v1/analytics/events` endpoint handles switch changes and existing explicit choices. Legacy totals-only preferences remain effective until changed. The report recalculates from stored operations. Opting out immediately stops local collection and clears the device queue. Server changes apply after sync. If signed out while offline, an unsent withdrawal retries only for the same owner on return. An opt-out does not erase service records or previously delivered activity.
+Restoring a session on its own only reads `GET /api/v1/analytics/preference`. A matching signup receipt can resume the account check across relaunch. Without a match an older session waits for a disclosed login or password completion. The regular `POST /api/v1/analytics/events` endpoint handles switch changes and existing explicit choices. Legacy totals-only preferences remain effective until changed. The report recalculates from stored operations. Opting out immediately stops local collection and clears the device queue. Server changes apply after sync. If signed out while offline, an unsent withdrawal retries only for the same owner on return. An opt-out does not erase service records or previously delivered activity.
 
-**Before rollout** review the default-on data flow against [Apple guidelines 5.1.1 and 5.1.2](https://developer.apple.com/app-store/review/guidelines/#privacy), including the separate requirements for disclosure and third-party sharing. The manifest and a developer assessment of legal basis do not establish Apple approval. Publish matching privacy information and review App Store Connect answers for linked Analytics purposes. Apply the account migration before deploying the API. Validate with a non-sending internal identity before any public release. The live two-choice service support does not implement this draft endpoint.
+**Before rollout** review the default-on data flow against [Apple guidelines 5.1.1 and 5.1.2](https://developer.apple.com/app-store/review/guidelines/#privacy), including the separate requirements for disclosure and third-party sharing. The manifest and a developer assessment of legal basis do not establish Apple approval. Publish matching privacy information and review App Store Connect answers for linked Analytics purposes. Apply the account migration before deploying the API. Validate with a non-sending internal identity before any public release. The live service does not implement these new endpoints.
 
 ## Architecture and identity
 
@@ -44,7 +69,7 @@ Restoring a session on its own only reads `GET /api/v1/analytics/preference`. A 
 
 Supabase Auth UUID is canonical. `homeowners.auth_user_id` maps it to the distinct homeowner UUID used by quote intakes, uploads, and legacy conversations. Do not confuse these identifiers. Multiple installations of one verified account share a single unique `analytics_people.cio_id` mapping.
 
-Legacy and browser clients can retain anonymous events in the first-party queue. This iOS version does not use that flow. They are not exported as duplicate Customer.io people. Verification uses the current Auth user, not an email passed by a client. The worker looks up the verified email in Customer.io and refuses ambiguous results. Existing `provider-referral:<provider>:<lead>` IDs, emails, unsubscribe, suppression, and eligibility attributes remain unchanged. Updates use the immutable Customer.io `cio_id`. New profiles use `takeshape:<authUUID>` and are marked `do_not_contact=true`, `campaign_eligible=false`. Analytics settings never change marketing consent.
+Legacy and browser clients retain anonymous events in a separate first-party queue. This iOS version uses the guest flow above. Verification uses the current Auth user, not an email passed by a client. The worker looks up the verified email in Customer.io and refuses ambiguous results. Existing `provider-referral:<provider>:<lead>` IDs, emails, unsubscribe, suppression, and eligibility attributes remain unchanged. Updates use the immutable Customer.io `cio_id`. New profiles use `takeshape:<authUUID>` and are marked `do_not_contact=true`, `campaign_eligible=false`. Analytics settings never change marketing consent.
 
 Customer.io attributes added: `takeshape_auth_user_id`, `takeshape_homeowner_id`, `takeshape_analytics_schema=1`. The IDs support private chat lookup; transcripts and media never go into analytics.
 
@@ -58,7 +83,7 @@ Customer.io attributes added: `takeshape_auth_user_id`, `takeshape_homeowner_id`
 | `onboarding_step_viewed` | Onboarding state transition, including replay dimension. |
 | `scan_started`, `scan_completed`, `scan_cancelled`, `scan_failed` | Client capture activity; capture_mode distinguishes lidar/walkthrough. Completion follows local save, not merely Stop. Interrupted attempts can later recover and complete. |
 | `upload_started`, `upload_completed`, `upload_failed` | Client transfer attempt/outcome; revision fences existing product delivery. |
-| `signup_submitted`, `sign_in_completed` | The current iOS version can report sign_in_completed after the account check. It omits guest signup_submitted. |
+| `signup_submitted`, `sign_in_completed` | The current iOS version can report sign_in_completed after the account check. Guest signup_submitted records a validated submission attempt, without contact data. |
 | `chat_started`, `message_sent`, `reply_received`, `chat_failed`, `quote_cta_clicked` | Client action or received response. Local capture-help replies are explicitly distinguished. |
 | `account_created`, `account_confirmed` | Auth timestamps on the legacy explicit-choice path within the retention window. The default path does not backfill guest account creation or confirmation. |
 | `conversation_started`, `message_persisted`, `reply_persisted` | Same transaction as durable quote-intake transcript records. |
