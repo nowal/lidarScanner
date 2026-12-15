@@ -1,5 +1,25 @@
 # Customer.io product analytics — December 11, 2026
 
+## Current design reporting — December 14, 2026
+
+For design decisions, use the private live report in the [TakeShape SQL editor](https://supabase.com/dashboard/project/pxnbfdsyuzweevkvremi/sql/new). It works with the existing app, without an analytics prompt, new device collection or a TestFlight release. Mobile PR 21 and the associated build 28 archive are a deferred opt-in variant. The event contract below describes that separate integration. Do not treat a service operation as consent to export a profile.
+
+```sql
+select * from analytics_private.service_design_metrics order by position;
+```
+
+This admin-only view recalculates from existing service records on every read. It has no snapshot or scheduling job. Counts cover the last 7 days, the preceding 7 days and the last 30 and 90 days. Only counts and metric names/positions leave the query. App users and the API service role cannot query the view. The report excludes explicitly opted-out and deleting accounts. Removed source records drop out automatically. Internal use, testing, returning users and multiple projects can affect every total. These are operational counts, not unique customers or attributed campaigns.
+
+- Homeowner profiles include guest records. Confirmations use the email confirmation date on currently linked accounts. These are independent totals, not a signup conversion rate.
+- Projects use the first retained scan context or walkthrough video registration per owner and project. Revisions and ancillary files do not create new projects. Publication checks for a matching **current** server revision. An unmatched revision may still be in progress, be missing older metadata or have been superseded. This is not a failure rate or evidence of a physical scan.
+- A later chat or request counts once per project when a thread for that same owner and project was created at or after the first retained upload and has a homeowner message or a request, respectively. Existing threads and older flows are excluded from those two counts.
+- Saved threads include empty drafts. Message and reply counts check only the order of sender roles, without selecting text. An opening greeting does not count as a reply. Threads with a request count the saved request reference independently. Legacy chat turns are separate. Quote requests use the request creation time across flows and acceptance checks the stored acceptance record.
+- Each project, thread and request cohort shows its **current** outcomes. Older cohorts have more time to progress. Device-only activity, first open, permission choices, offline attempts, cancellations, account-level journeys and attribution to a particular email cannot be inferred from this report. It never reads the Customer.io queue or sends events.
+
+The public policy describes service totals separately from optional app events. For App Store privacy, include Analytics for linked Product Interaction and User ID along with existing functionality purposes. The report does not use email addresses, device IDs, contact details, ad tracking or marketing lists. Product interaction data used for design is distinct from the user's actual text or media.
+
+Run `node tests/analytics/service_design_metrics.test.mjs` from the backend folder with `PGLITE_PATH` set to a test-only PGlite installation. To remove only the report, drop the view `analytics_private.service_design_metrics`. It has no writes, triggers or dependencies from the app.
+
 ## Architecture and identity
 
 `POST /api/v1/analytics/events` accepts bounded, consented events into a Supabase transactional outbox. A random subject UUID plus a separately generated secret proves continuity of one installation/browser; only a live Supabase `/auth/v1/user` verification can attach an auth user. URL parameters never identify a person. The subject can bind from anonymous to one user, never between users. A different account or logout rotates the client subject and drops pending local history. Guest-to-registered upgrades retain the same Supabase UUID.
