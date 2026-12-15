@@ -18,7 +18,8 @@ create table public.scan_upload_heads(home_id uuid, owner_id uuid, current_revis
 create table public.home_assets(id uuid primary key,homeowner_id uuid,asset_type text,metadata_json jsonb,created_at timestamptz default now());
 `);
 for (const file of ['20261211155349_customerio_product_analytics.sql','20261211160654_customerio_delivery_fences.sql','20261211161058_customerio_funnel_summary.sql','20261211161735_customerio_consent_order.sql',
-    '20261215020438_service_design_metrics.sql','20261215143043_app_analytics_settings.sql']) {
+    '20261215020438_service_design_metrics.sql','20261215143043_app_analytics_settings.sql',
+    '20261215150000_account_analytics_default.sql']) {
  await db.exec(await readFile(new URL('../../supabase/migrations/'+file, import.meta.url),'utf8'));
 }
 const user='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
@@ -107,11 +108,63 @@ assert.equal((await db.query('select count(*)::int n from analytics_outbox')).ro
 await setChoice(conversation,other,'off',-500);
 assert.equal(await countProfiles(),0);
 assert.equal((await db.query('select count(*)::int n from analytics_outbox')).rows[0].n,1);
+// A disclosed default can only initialize a brand-new, verified account.
+// It cannot claim an anonymous subject, overwrite a choice or replay old events.
+const account = '88888888-8888-4888-8888-888888888888';
+const accountDevice = '99999999-9999-4999-8999-999999999999';
+const accountHomeowner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const otherDevice = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const accountBatch = async (device, owner, at=null, events=[]) => (await db.query(
+  'select public.analytics_account_v1($1,$2,$3,$4,$5) as receipt',
+  [device,'a'.repeat(64),owner,at,JSON.stringify(events)]
+)).rows[0].receipt;
+await db.query('insert into auth.users values($1,now())',[account]);
+await db.query('insert into homeowners values($1,$2,now())',[accountHomeowner,account]);
+await assert.rejects(accountBatch(accountDevice,null),/invalid account/);
+await assert.rejects(accountBatch(accountDevice,account,null,[event]),/invalid account/);
+await assert.rejects(accountBatch(home,account),/ownership/);
+assert.equal((await accountBatch(home,other)).preference.account_default_at,null,'prior withdrawal wins');
+const initialized = await accountBatch(accountDevice,account);
+const activation = initialized.preference.account_default_at;
+assert.ok(activation && !initialized.preference.consent);
+assert.equal(await countProfiles(),1);
+assert.equal((await accountBatch(otherDevice,account)).preference.account_default_at,activation);
+const countAccount = async () => (await db.query(
+  'select count(*)::int n from analytics_outbox where auth_user_id=$1',[account])).rows[0].n;
+assert.equal(await countAccount(),0);
+await accountBatch(accountDevice,account,new Date(0).toISOString(),[event]);
+assert.equal(await countAccount(),0);
+await accountBatch(accountDevice,account,activation,[event]);
+await accountBatch(accountDevice,account,activation,[event]);
+assert.equal(await countAccount(),1);
+await db.query("insert into home_assets values($1,$2,'walkthrough_video',$3)",[accountDevice,accountHomeowner,JSON.stringify({scan_id:home})]);
+assert.equal(await countAccount(),2,'new server outcomes are included');
+const claimed = (await db.query('select * from analytics_claim(5)')).rows;
+assert.ok(claimed.some(e=>e.auth_user_id===account),'worker can claim default account activity');
+await setChoice(otherDevice,account,'off',-100);
+assert.equal(await countAccount(),0);
+assert.equal(await countProfiles(),0);
+const stale = await accountBatch(accountDevice,account,activation,[event]);
+assert.deepEqual(stale.accepted,[event.id]);
+assert.equal(stale.preference.account_default_at,null);
+assert.equal((await accountBatch(accountDevice,account)).preference.account_default_at,null);
+assert.equal(await countAccount(),0,'other phone cannot restore activity');
+await setChoice(otherDevice,account,'share',0);
+await accountBatch(accountDevice,account,activation,[event]);
+assert.equal(await countAccount(),0,'re-enabling does not restore old batches');
+assert.equal(await countProfiles(),1);
+await setChoice(otherDevice,account,'totals',10);
+assert.equal((await accountBatch(accountDevice,account)).preference.totals_only,true);
+assert.equal(await countAccount(),0);
+await db.query('select analytics_delete_account($1)',[account]);
+await assert.rejects(accountBatch(accountDevice,account),/deleted/);
 await db.exec('set role anon');
+await assert.rejects(accountBatch(accountDevice,account),/permission denied/);
 await assert.rejects(setChoice(home,other,'share',0),/permission denied/);
 await assert.rejects(db.query('select * from public.analytics_outbox'),/permission denied/);
 await assert.rejects(db.query('select analytics_claim(1)'),/permission denied/);
 await db.exec('reset role; set role authenticated');
+await assert.rejects(accountBatch(accountDevice,account),/permission denied/);
 await assert.rejects(setChoice(home,other,'share',0),/permission denied/);
 await assert.rejects(db.query('select * from public.analytics_people'),/permission denied/);
 await assert.rejects(db.query('select analytics_delete_account($1)',[other]),/permission denied/);

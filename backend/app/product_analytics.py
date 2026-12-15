@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone, timedelta
+from typing import Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -94,6 +95,16 @@ class Batch(BaseModel):
         return value
 
 
+class AccountBatch(BaseModel):
+    """An account default is distinct from an explicit choice in Batch."""
+    model_config = ConfigDict(extra='forbid')
+    subject_id: UUID
+    subject_secret: UUID
+    notice_version: Literal['ios-account-v1']
+    account_default_at: datetime | None = None
+    events: list[Event] = Field(default_factory=list, max_length=50)
+
+
 async def rpc(name: str, body: dict):
     result = await supabase_store._rest().post('/rpc/' + name, json=body)
     result.raise_for_status()
@@ -126,10 +137,43 @@ async def preference(response: Response, x_homeowner_token: str | None = Header(
         user = await verified_user(x_homeowner_token)
         result = await supabase_store._rest().get('/analytics_people', params={
             'auth_user_id': 'eq.' + user['id'], 'deleting': 'eq.false',
-            'select': 'consent,totals_only,consent_updated_at', 'limit': '1'})
+            'select': 'consent,totals_only,consent_updated_at,account_default_at', 'limit': '1'})
         result.raise_for_status()
         rows = result.json()
         return {'preference': rows[0] if rows else None}
+    except httpx.HTTPError as error:
+        raise HTTPException(503, 'Analytics unavailable') from error
+
+
+@router.post('/analytics/account', status_code=202)
+async def account_activity(batch: AccountBatch, x_homeowner_token: str | None = Header(default=None)):
+    """Only an authenticated homeowner may initialize a disclosed account default."""
+    if not x_homeowner_token:
+        raise HTTPException(401, 'Sign in required')
+    if batch.account_default_at is None and batch.events:
+        raise HTTPException(422, 'Check account preference before sending activity')
+    if batch.account_default_at is not None and batch.account_default_at.tzinfo is None:
+        raise HTTPException(422, 'Account activation time must include timezone')
+    if not supabase_store.enabled():
+        raise HTTPException(503, 'Analytics unavailable')
+    try:
+        user = await verified_user(x_homeowner_token)
+        if (not user or user.get('is_anonymous') is not False
+                or not user.get('email_confirmed_at') or not user.get('email')
+                or not await supabase_store.resolve_homeowner(user['id'])):
+            raise HTTPException(403, 'Verified homeowner required')
+        receipt = await rpc('analytics_account_v1', {
+            'p_subject': str(batch.subject_id),
+            'p_secret_hash': hashlib.sha256(str(batch.subject_secret).encode()).hexdigest(),
+            'p_user': user['id'],
+            'p_default_at': batch.account_default_at.isoformat() if batch.account_default_at else None,
+            'p_events': [e.model_dump(mode='json') for e in batch.events],
+        })
+        return {**receipt, 'delivery': 'queued'}
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 409 or 'ownership' in error.response.text:
+            raise HTTPException(409, 'Start a new analytics subject') from error
+        raise HTTPException(503, 'Analytics unavailable') from error
     except httpx.HTTPError as error:
         raise HTTPException(503, 'Analytics unavailable') from error
 
@@ -231,11 +275,12 @@ async def deliver_row(row, cio: CustomerIO):
     owner = row.get('auth_user_id')
     if not owner:
         raise ValueError('awaiting_verified_account')
-    # Recheck both consent and live Auth on each attempt, including after a lease.
+    # Recheck the effective choice and live Auth even after acquiring a lease.
     result = await supabase_store._rest().get('/analytics_people', params={'auth_user_id': 'eq.' + owner})
     result.raise_for_status()
     people = result.json()
-    if not people or not people[0]['consent'] or people[0]['deleting']:
+    if (not people or people[0]['deleting']
+            or not (people[0]['consent'] or people[0].get('account_default_at'))):
         raise ValueError('analytics_disabled')
     person = people[0]
     result = await cio.client.get(settings.supabase_url.rstrip('/') + '/auth/v1/admin/users/' + owner,
@@ -249,11 +294,23 @@ async def deliver_row(row, cio: CustomerIO):
     if os.getenv('CUSTOMER_IO_DELIVERY_MODE', 'off') == 'internal' and user['email'].lower() not in allow:
         raise ValueError('outside_internal_allowlist')
     homeowner = await supabase_store.resolve_homeowner(owner)
+    if person.get('account_default_at') and not homeowner:
+        raise ValueError('awaiting_verified_account')
     cio_id = await cio.identify(owner, homeowner['id'] if homeowner else None, user['email'], person.get('cio_id'))
     # A unique constraint prevents two backend users from attaching to one CIO profile.
-    result = await supabase_store._rest().patch('/analytics_people', params={'auth_user_id': 'eq.' + owner, 'deleting': 'eq.false'},
-                                               json={'cio_id': cio_id})
+    # Recheck after resolving the profile, before updating it or sending events.
+    # Withdrawal can race with the lookup. An empty match means the choice changed.
+    match = {'auth_user_id': 'eq.' + owner, 'deleting': 'eq.false', 'select': 'auth_user_id'}
+    if person.get('account_default_at'):
+        match['account_default_at'] = 'eq.' + person['account_default_at']
+    else:
+        match['consent'] = 'eq.true'
+        match['consent_updated_at'] = 'eq.' + person['consent_updated_at']
+    result = await supabase_store._rest().patch('/analytics_people', params=match, json={'cio_id': cio_id},
+                                               headers={'Prefer': 'return=representation'})
     result.raise_for_status()
+    if not result.json():
+        raise ValueError('analytics_disabled')
     await cio.request('PUT', '/api/v1/customers/cio_' + quote(cio_id, safe=''), body={
         'takeshape_auth_user_id': owner, 'takeshape_homeowner_id': homeowner['id'] if homeowner else None,
         'takeshape_analytics_schema': 1,
@@ -295,7 +352,7 @@ async def run_worker():
 async def summary(response: Response, days: int = 30):
     response.headers['Cache-Control'] = 'no-store'
     return {'days': min(max(days, 1), 30), 'counts': await rpc('analytics_summary', {'p_days': min(max(days, 1), 30)}),
-            'scope': 'consented events retained up to 30 days; anonymous subjects are not verified people or installs'}
+            'scope': 'app activity retained up to 30 days; anonymous subjects are not verified people or installs'}
 
 
 @router.get('/ops/analytics/users/{auth_user_id}/conversations', dependencies=[Depends(require_ops_token)])
