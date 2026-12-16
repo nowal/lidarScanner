@@ -111,7 +111,7 @@ class GuestBatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     guest_id: UUID
     guest_secret: UUID
-    notice_version: Literal['ios-guest-v1', 'ios-guest-controls-v2']
+    notice_version: Literal['ios-guest-v1', 'ios-guest-controls-v2', 'ios-guest-no-ui-v3']
     action: Literal['track', 'withdraw', 'link']
     events: list[Event] = Field(default_factory=list, max_length=50)
 
@@ -143,7 +143,7 @@ class AccountBatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     subject_id: UUID
     subject_secret: UUID
-    notice_version: Literal['ios-account-v1', 'ios-account-footer-v2']
+    notice_version: Literal['ios-account-v1', 'ios-account-footer-v2', 'ios-account-switch-v3']
     account_default_at: datetime | None = None
     events: list[Event] = Field(default_factory=list, max_length=50)
 

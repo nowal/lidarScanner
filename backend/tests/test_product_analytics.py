@@ -197,7 +197,7 @@ async def test_default_requires_known_ui_and_verified_owner_without_claiming_con
     monkeypatch.setattr(analytics, 'verified_user', verify)
     monkeypatch.setattr(analytics.supabase_store, 'resolve_homeowner', lookup)
     monkeypatch.setattr(analytics, 'rpc', rpc)
-    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), notice_version='ios-account-footer-v2')
+    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), notice_version='ios-account-switch-v3')
     url = '/api/v1/analytics/account'
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
         assert (await client.post(url, json=data)).status_code == 401

@@ -12,9 +12,15 @@ from app.main import app
 
 
 def guest_data():
-    return dict(guest_id=str(uuid4()), guest_secret=str(uuid4()), action='track', notice_version='ios-guest-controls-v2',
+    return dict(guest_id=str(uuid4()), guest_secret=str(uuid4()), action='track', notice_version='ios-guest-no-ui-v3',
                 events=[dict(name='scan_started', id=str(uuid4()), occurred_at=datetime.now(timezone.utc).isoformat(),
                              properties={'platform':'ios', 'sequence':'1', 'capture_mode':'walkthrough'})])
+
+
+@pytest.mark.parametrize('version', ['ios-guest-v1', 'ios-guest-controls-v2', 'ios-guest-no-ui-v3'])
+def test_guest_versions_keep_prior_withdrawals_valid(version):
+    batch = analytics.GuestBatch(**(guest_data() | {'notice_version': version, 'events': [], 'action': 'withdraw'}))
+    assert batch.action == 'withdraw'
 
 
 @pytest.mark.parametrize('extra', [
