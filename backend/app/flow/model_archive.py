@@ -46,7 +46,7 @@ def status(state: dict) -> dict:
 
 async def begin(home: str, body, owner: str, background) -> dict:
     from ..flow_api import _check_scan_object
-    package = body.model.model_dump()
+    package = body.model.model_dump(exclude_none=True)
     _check_scan_object(home, owner, package['bucket'], package['objectPath'], '.usdz.gz')
     if not re.fullmatch(r'home-[a-f0-9]{64}\.usdz\.gz', Path(package['objectPath']).name):
         raise HTTPException(422, detail='The home archive needs its immutable content hash')
@@ -88,9 +88,16 @@ def unpack(archive: Path, directory: Path, package: dict, expected: set[str]) ->
                 raise ValueError('The whole-home package layout is invalid')
             present = {m.group(1) for name in names
                        if (m := re.fullmatch(r'rooms/(room-[0-9]+)/model\.usdz', name))}
-            if present != expected:
+            # The finished model can have fewer components than captures:
+            # Rebuild as one absorbs new captures into existing model hosts.
+            # No unexplained omissions, extra areas, self-links or chains.
+            hosts = package.get('areaHosts') or {}
+            if (not present or not present <= expected or set(hosts) != expected - present
+                    or any(not isinstance(keys, list) or not keys
+                           or len(keys) != len(set(keys)) or not set(keys) <= present
+                           for keys in hosts.values())):
                 raise ValueError('The whole-home model must contain every saved area')
-            for key in sorted(expected):
+            for key in sorted(present):
                 entry = bundle.getinfo(f'rooms/{key}/model.usdz')
                 if entry.compress_type != zipfile.ZIP_STORED or not 0 < entry.file_size <= total:
                     raise ValueError('An embedded area model is invalid')
@@ -101,6 +108,32 @@ def unpack(archive: Path, directory: Path, package: dict, expected: set[str]) ->
         return files
     except (gzip.BadGzipFile, EOFError, zipfile.BadZipFile) as exc:
         raise ValueError('The uploaded model archive is damaged') from exc
+
+
+def resolve_capture_models(models: dict, area_hosts: dict[str, list[str]]) -> dict:
+    """Publish a logical model for each capture without copying physical assets.
+    A capture spread across multiple hosts records all those components.
+    Legacy single-link readers can use the complete home, while scoped quote
+    snapshots use only the relevant hosts.
+    """
+    if not area_hosts:
+        return models
+    resolved = dict(models)
+    members: dict[str, list[str]] = {}
+    for capture, hosts in area_hosts.items():
+        for host in hosts:
+            members.setdefault(host, []).append(capture)
+    for host, captures in members.items():
+        resolved[host] = dict(models[host], modelScope='combined_area',
+                              modelAreaKeys=sorted([host, *captures]))
+    for capture, hosts in area_hosts.items():
+        if len(hosts) == 1:
+            resolved[capture] = dict(resolved[hosts[0]])
+        else:
+            resolved[capture] = dict(models['home'], modelScope='whole_home',
+                                     modelAreaKeys=sorted(set(models) - {'home'} | set(area_hosts)),
+                                     componentModels=[dict(resolved[host], key=host) for host in hosts])
+    return resolved
 
 
 def tus_endpoint() -> str:
@@ -249,7 +282,8 @@ async def prepare(home: str, revision: str, owner: str, token: str, state: dict)
             models[key] = {'bucket': BUCKET, 'object': object_path, 'bytes': size,
                           'uploadedAt': home_registry.now_iso(), 'file': f'{key}.usdz'}
             progress['completedModels'] += 1
-        await transition(home, 'complete', revision, owner, {'token': token, 'models': models, 'assets': assets})
+        await transition(home, 'complete', revision, owner, {'token': token,
+            'models': resolve_capture_models(models, package.get('areaHosts') or {}), 'assets': assets})
     except Exception as exc:
         scan_uploads.logger.warning('Home model preparation failed %s revision=%s (%s)', home, revision, type(exc).__name__)
         progress.update(status='failed', error=(str(exc)[:200] if isinstance(exc, ValueError)

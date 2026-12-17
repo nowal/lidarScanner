@@ -579,8 +579,16 @@ async def _home_model_link(state: FlowState) -> dict[str, Any]:
     label = room.display_name if room else "this home"
     candidates: list[tuple[str, dict]] = []
     if room is not None and room.model:
-        candidates.append((room.display_name, room.model))
-    if index.home_model:
+        scope = room.model.get('modelScope')
+        if scope == 'whole_home' and state.scope_intent != 'whole_home':
+            # Only the revision-pinned viewer can represent this selection.
+            # Never issue a whole-home URL for a multi-host area.
+            return {"status": "not_available", "reason": "Combined area requires the scan viewer"}
+        label = ('whole home (combined areas)' if scope == 'whole_home' else
+                 f'{room.display_name} (combined area)' if scope == 'combined_area' else room.display_name)
+        candidates.append((label, room.model))
+    if index.home_model and not (room and room.model.get('modelScope') == 'combined_area'
+                                 and state.scope_intent != 'whole_home'):
         candidates.append(("whole home", index.home_model))
     for name, record in candidates:
         if record.get("object"):
@@ -753,7 +761,10 @@ async def save_request_snapshot(record: QuoteRequestRecord, *, require_model: bo
                           or not record.scanMedia.get('context', {}).get('object')):
         from fastapi import HTTPException
         raise HTTPException(409, 'The latest scan model and photos must finish uploading before requesting a quote.')
-    if require_model and record.scopeIntent == 'selected_rooms' and len(record.scanMedia['models']) != len(record.scanMedia['rooms']):
+    covered_areas = {key for model in record.scanMedia.get('models', [])
+                     for key in model.get('areaKeys', [model.get('key')])}
+    if require_model and record.scopeIntent == 'selected_rooms' and covered_areas != {
+            room['key'] for room in record.scanMedia.get('rooms', [])}:
         from fastapi import HTTPException
         raise HTTPException(409, 'Every selected area must finish uploading its model before requesting a quote.')
     if record.scanMedia.get('snapshotId'):

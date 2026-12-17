@@ -183,3 +183,85 @@ async def test_complete_object_is_adopted_after_lost_worker_response(tmp_path, m
     async def save(url): pytest.fail('No new upload')
     monkeypatch.setattr(supabase_store, 'stored_object_size', size)
     await archive.upload_model(file, 'owner/home/home-hash.usdz', None, save)
+
+
+@pytest.mark.parametrize('mapping, valid', [
+    ({'room-2': ['room-1']}, True),
+    ({}, False),
+    ({'room-2': []}, False),
+    ({'room-2': ['room-2']}, False),
+    ({'room-2': ['room-3']}, False),
+    ({'room-2': ['room-1', 'room-1']}, False),
+    ({'room-1': ['room-1'], 'room-2': ['room-1']}, False),
+    ({'room-2': ['room-1'], 'room-3': ['room-1']}, False),
+])
+def test_merge_mapping_must_explain_exactly_missing_captures(tmp_path, mapping, valid):
+    path, model, home, room = package(tmp_path)
+    model['areaHosts'] = mapping
+    if valid:
+        files = archive.unpack(path, tmp_path, model, {'room-1', 'room-2'})
+        assert set(files) == {'home', 'room-1'}
+        assert files['home'].read_bytes() == home
+        assert files['room-1'].read_bytes() == room
+    else:
+        with pytest.raises(ValueError, match='must contain every saved area'):
+            archive.unpack(path, tmp_path, model, {'room-1', 'room-2'})
+
+
+@pytest.mark.asyncio
+async def test_merged_update_publishes_all_capture_keys_with_only_physical_assets(staged, tmp_path, monkeypatch):
+    source, model, home, room = package(tmp_path)
+    model['areaHosts'] = {'room-2': ['room-1']}
+    current = state()
+    current['contextIndex']['rooms'].append({'key': 'room-2'})
+    events, uploaded = [], {}
+    async def base_transition(*a, **kw): return current
+    async def transition(h, action, revision, owner, payload=None):
+        events.append((action, copy.deepcopy(payload)))
+        return {}
+    async def download(bucket, path, target, **kw):
+        target.write_bytes(source.read_bytes())
+        return True
+    async def upload(file, object_path, url, save):
+        uploaded[file.stem] = file.read_bytes()
+    monkeypatch.setattr(scan_uploads, 'transition', base_transition)
+    monkeypatch.setattr(archive, 'transition', transition)
+    monkeypatch.setattr(supabase_store, 'download_object', download)
+    monkeypatch.setattr(archive, 'upload_model', upload)
+    await archive.prepare(HOME, REV, OWNER, 'token', {'package': model, 'progress': {'status': 'running'}})
+    complete = [payload for action, payload in events if action == 'complete']
+    assert len(complete) == 1
+    assert uploaded == {'home': home, 'room-1': room}
+    assert set(complete[0]['models']) == {'home', 'room-1', 'room-2'}
+    assert complete[0]['models']['room-1'] == complete[0]['models']['room-2']
+    assert complete[0]['models']['room-2']['modelScope'] == 'combined_area'
+    assert len(complete[0]['assets']) == 2
+
+
+def test_multi_host_capture_uses_whole_home_not_one_partial_host():
+    models = {key: {'object': key} for key in ['home', 'room-1', 'room-2']}
+    links = archive.resolve_capture_models(models, {'room-3': ['room-1', 'room-2']})
+    assert links['room-3']['object'] == 'home'
+    assert links['room-3']['modelScope'] == 'whole_home'
+    assert links['room-3']['modelAreaKeys'] == ['room-1', 'room-2', 'room-3']
+    assert [component['object'] for component in links['room-3']['componentModels']] == ['room-1', 'room-2']
+    assert links['room-1']['object'] == 'room-1'
+    assert links['room-2']['object'] == 'room-2'
+
+
+def test_legacy_registration_payload_keeps_immutable_package_shape(tmp_path):
+    _, model, _, _ = package(tmp_path)
+    body = flow_api.CompressedHomeUpload(revision=REV, model=model)
+    assert body.model.model_dump(exclude_none=True) == model
+    model['areaHosts'] = {'room-2': ['room-1']}
+    body = flow_api.CompressedHomeUpload(revision=REV, model=model)
+    assert body.model.model_dump(exclude_none=True) == model
+
+
+@pytest.mark.parametrize('mapping', [{'other': ['room-1']}, {'room-2': []},
+                                      {'room-2': ['home']}, {'room-2': ['room-1'] * 251}])
+def test_reject_invalid_mapping_before_starting_job(tmp_path, mapping):
+    from pydantic import ValidationError
+    _, model, _, _ = package(tmp_path)
+    with pytest.raises(ValidationError):
+        flow_api.CompressedHomeUpload(revision=REV, model=dict(model, areaHosts=mapping))

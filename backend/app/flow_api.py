@@ -18,7 +18,7 @@ import html as html_mod
 import logging
 import re
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
@@ -1228,11 +1228,17 @@ class ScanModelsUpload(BaseModel):
     models: list[ScanModelUpload] = Field(min_length=1, max_length=250)
 
 
+AreaKey = Annotated[str, Field(pattern=r'^room-[0-9]+$', max_length=64)]
+AreaHosts = Annotated[list[AreaKey], Field(min_length=1, max_length=250)]
+
+
 class CompressedHomeModel(ScanModelUpload):
     key: str = Field(pattern=r'^home$')
     encoding: str = Field(pattern=r'^gzip$')
     uncompressedBytes: int = Field(gt=0, le=1_048_576_000)
     sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+    # Optional, additive contract: captures absorbed into actual packaged areas.
+    areaHosts: dict[AreaKey, AreaHosts] | None = Field(default=None, max_length=250)
 
 
 class CompressedHomeUpload(BaseModel):

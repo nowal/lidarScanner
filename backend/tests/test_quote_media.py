@@ -426,3 +426,88 @@ async def test_old_sparse_snapshot_recovers_only_camera_metadata(tmp_path, monke
     assert len(photos) == 3 and photos[0]['camera']['position'] == [2,4.2,1]
     assert photos[1]['camera'] == existing_camera and photos[2] == snap['photos'][2]
     assert 'camera' not in snap['photos'][0]
+
+
+@pytest.mark.asyncio
+async def test_merged_selected_captures_share_one_download_and_still_satisfy_readiness(monkeypatch):
+    from app.flow import model_archive
+    from app.flow_quotes import save_request_snapshot
+    raw = index()
+    links = model_archive.resolve_capture_models(
+        {'home': raw['homeModel'], 'room-1': raw['rooms'][0]['model']},
+        {'room-2': ['room-1']})
+    for room in raw['rooms']:
+        room['model'] = links[room['key']]
+    async def transition(*a, **kw):
+        return {'revision': REV, 'ownerId': OWNER, 'publishedIndex': raw}
+    async def save(rec, **kw): return rec
+    monkeypatch.setattr(media.scan_uploads, 'transition', transition)
+    monkeypatch.setattr(quote_store, 'save', save)
+    rec = record(scopeIntent='selected_rooms', scopeRooms=['Kitchen', 'Living room'])
+    await save_request_snapshot(rec, require_model=True, expected_revision=REV)
+    assert len(rec.scanMedia['models']) == 1
+    assert set(rec.scanMedia['models'][0]['areaKeys']) == {'room-1', 'room-2'}
+    assert rec.scanMedia['models'][0]['object'] == links['room-1']['object']
+    assert 'combined' in rec.scanMedia['models'][0]['label']
+    assert len(rec.scanMedia['rooms']) == 2
+    from app import quote_media_api
+    async def authorized(*a): return rec
+    async def status(*a): return {'status': 'ready'}
+    monkeypatch.setattr(media, 'authorized', authorized)
+    monkeypatch.setattr(media, 'conversion_status', status)
+    public = json.loads((await quote_media_api.status(rec.id, rec.scanMedia['expiresAt'], 'test')).body)
+    assert public['models'][0]['areaKeys'] == ['room-1', 'room-2']
+    assert 'object' not in public['models'][0]
+    single = record(scopeIntent='single_room', roomKey='room-2')
+    snap = await media.capture(single)
+    assert snap['models'][0]['object'] == links['room-1']['object']
+    assert snap['models'][0]['areaKeys'] == ['room-2']
+
+
+@pytest.mark.asyncio
+async def test_multi_host_selected_capture_downloads_only_its_hosts(monkeypatch):
+    from app.flow import model_archive
+    from app.flow_quotes import save_request_snapshot
+    raw = index()
+    host_models = {r['key']: r['model'] for r in raw['rooms']}
+    links = model_archive.resolve_capture_models(
+        {'home': raw['homeModel'], **host_models}, {'room-3': ['room-1', 'room-2']})
+    raw['rooms'].append({'key': 'room-3', 'name': 'Rescan', 'frameIds': []})
+    for room in raw['rooms']:
+        room['model'] = links[room['key']]
+    async def transition(*a, **kw):
+        return {'revision': REV, 'ownerId': OWNER, 'publishedIndex': raw}
+    async def save(rec, **kw): return rec
+    monkeypatch.setattr(media.scan_uploads, 'transition', transition)
+    monkeypatch.setattr(quote_store, 'save', save)
+    rec = record(scopeIntent='selected_rooms', scopeRooms=['Rescan'])
+    await save_request_snapshot(rec, require_model=True, expected_revision=REV)
+    assert {m['object'] for m in rec.scanMedia['models']} == {m['object'] for m in host_models.values()}
+    assert all(m['areaKeys'] == ['room-3'] for m in rec.scanMedia['models'])
+
+    # Missing components must never fall back to the complete home.
+    raw['rooms'][-1]['model']['componentModels'] = []
+    assert not (await media.capture(rec))['models']
+
+
+@pytest.mark.asyncio
+async def test_legacy_link_cannot_widen_a_merged_selection(monkeypatch):
+    from types import SimpleNamespace
+    from app.flow import home_registry, model_archive
+    from app.flow_quotes import _home_model_link
+    raw = index()
+    links = model_archive.resolve_capture_models(
+        {'home': raw['homeModel'], **{r['key']: r['model'] for r in raw['rooms']}},
+        {'room-3': ['room-1', 'room-2']})
+    raw['rooms'].append({'key': 'room-3', 'name': 'Rescan', 'frameIds': []})
+    for room in raw['rooms']:
+        room['model'] = links[room['key']]
+    async def load(*a): return media.HomeIndex.from_json(raw)
+    async def sign(bucket, obj):
+        assert obj != raw['homeModel']['object']
+        return None
+    monkeypatch.setattr(home_registry, 'load_index_async', load)
+    monkeypatch.setattr(media.supabase_store, '_signed_storage_url', sign)
+    for key in ['room-3', 'room-1']:
+        state = SimpleNamespace(home_id=HOME, active_room_key=key, scope_intent='single_room')
+        assert (await _home_model_link(state))['status'] == 'not_available'
