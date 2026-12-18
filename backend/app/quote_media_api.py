@@ -42,7 +42,10 @@ async def status(request_id: str, exp: int, sig: str):
     models = []
     for n, m in enumerate(scan['models']):
         state = await media.conversion_status(scan, m)
-        models.append({'label': m['label'], 'key': m['key'], 'status': state['status'], 'index': n})
+        public = {'label': m['label'], 'key': m['key'], 'status': state['status'], 'index': n}
+        if m.get('areaKeys'):
+            public['areaKeys'] = m['areaKeys']
+        models.append(public)
     photos = await media.photos_with_camera(scan)
     from .flow.ops_email import _scan_facts
     from .flow.provider_brief import build as provider_brief

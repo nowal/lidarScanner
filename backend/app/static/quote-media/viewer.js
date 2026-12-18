@@ -42,7 +42,8 @@ function renderProjectBrief(brief) {
 }
 function modelPhotos() {
   const model = snapshot.models[selected];
-  return snapshot.photos.filter(p => p.supplemental || !p.roomKey || !model || model.key === 'home' || p.roomKey === model.key);
+  const keys = model?.areaKeys || [model?.key];
+  return snapshot.photos.filter(p => p.supplemental || !p.roomKey || !model || model.key === 'home' || keys.includes(p.roomKey));
 }
 function showPhoto(photo, opener) {
   if (!photo) return;

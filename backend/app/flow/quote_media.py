@@ -77,8 +77,29 @@ async def capture(record) -> dict:
     else:
         candidates = [(r.key, r.display_name, r.model) for r in rooms]
     for key, label, m in candidates:
-        if m.get('bucket') == BUCKET and re.search(r'-[a-f0-9]{64}\.usdz$', m.get('object', '')):
-            models.append(dict(key=key, label=label, bucket=BUCKET, object=m['object'], bytes=m.get('bytes', 0)))
+        # A rescan can be represented by multiple physical hosts. Do not
+        # expose unrelated home geometry just because the legacy single-model
+        # link points at the whole home. All components must be available.
+        if m.get('modelScope') == 'whole_home' and key != 'home' and not m.get('componentModels'):
+            continue
+        components = m.get('componentModels') or [m]
+        if not all(c.get('bucket') == BUCKET and re.search(r'-[a-f0-9]{64}\.usdz$', c.get('object', ''))
+                   for c in components):
+            continue
+        for component in components:
+            scope = component.get('modelScope')
+            existing = next((item for item in models if item['object'] == component['object']), None) if scope else None
+            if existing is not None:
+                keys = existing.setdefault('areaKeys', [existing['key']])
+                if key not in keys:
+                    keys.append(key)
+                continue
+            item = dict(key=key, label=label, bucket=BUCKET, object=component['object'], bytes=component.get('bytes', 0))
+            if scope:
+                suffix = f" · {component['key']}" if len(components) > 1 else ''
+                item.update(areaKeys=[key], modelScope=scope,
+                            label='Whole home (combined areas)' if scope == 'whole_home' else f'{label} (combined area){suffix}')
+            models.append(item)
     supplemental = (((record.quoteDraft or {}).get('intake') or {}).get('supplementalPhotos') or [])
     # intakeDetails is also accepted on the public direct-submission endpoint.
     # Never turn caller-provided paths into service-role downloads of other
