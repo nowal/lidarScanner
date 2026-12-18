@@ -19,8 +19,8 @@ create table public.home_assets(id uuid primary key,homeowner_id uuid,asset_type
 `);
 for (const file of ['20261211155349_customerio_product_analytics.sql','20261211160654_customerio_delivery_fences.sql','20261211161058_customerio_funnel_summary.sql','20261211161735_customerio_consent_order.sql',
     '20261215020438_service_design_metrics.sql','20261215143043_app_analytics_settings.sql',
-    '20261215150000_account_analytics_default.sql',
-    '20261215153500_guest_analytics.sql']) {
+    '20261218154851_account_analytics_default.sql',
+    '20261218154858_guest_analytics.sql']) {
  await db.exec(await readFile(new URL('../../supabase/migrations/'+file, import.meta.url),'utf8'));
 }
 const user='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';

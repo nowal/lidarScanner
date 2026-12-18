@@ -1,8 +1,8 @@
-# Customer.io product analytics — December 11, 2026
+# Customer.io product analytics — December 18, 2026
 
 ## Current design reporting — December 14, 2026
 
-For design decisions, use the private live report in the [TakeShape SQL editor](https://supabase.com/dashboard/project/pxnbfdsyuzweevkvremi/sql/new). It works with the existing app, without an analytics prompt, new device collection or a TestFlight release. The single-switch version in mobile PR 21 is a draft. The existing service report by itself never authorizes individual delivery.
+For design decisions, use the private live report in the [TakeShape SQL editor](https://supabase.com/dashboard/project/pxnbfdsyuzweevkvremi/sql/new). It works with the existing app, without an analytics prompt, new device collection or a TestFlight release. TestFlight builds 28 and 29 include the single-switch client from mobile PR 21. The existing service report by itself never authorizes individual delivery.
 
 ```sql
 select * from analytics_private.service_design_metrics order by position;
@@ -20,13 +20,13 @@ The public policy describes service totals separately from optional app events. 
 
 Run `node tests/analytics/service_design_metrics.test.mjs` from the backend folder with `PGLITE_PATH` set to a test-only PGlite installation. To remove only the report, drop the view `analytics_private.service_design_metrics`. It has no writes, triggers or dependencies from the app.
 
-## Draft pre-signup analytics and drop-off report — December 16, 2026
+## Pre-signup analytics and drop-off report
 
-This development draft supersedes the signup-footer UI. No new archive has been distributed. The guest screen starts pseudonymous activity by default after session resolution, including when opening a saved project. The app preserves prior opt-outs. It has no in-app guest control, analytics notice or signup footer while those designs are under review. Signed-in homeowners have one switch. The server delivery settings are independent and unchanged. Before distribution, revisit the accessible in-app policy link, disclosure, permission and withdrawal flow against [App Review Guideline 5.1.1](https://developer.apple.com/app-store/review/guidelines/#privacy).
+The guest screen starts pseudonymous activity by default after session resolution, including when opening a saved project. The app preserves prior opt-outs. It has no in-app guest control, analytics notice or signup footer in these two builds. Signed-in homeowners have one switch. Server delivery is configured independently. Before public distribution, review the accessible in-app policy link, disclosure, permission and withdrawal flow against [App Review Guideline 5.1.1](https://developer.apple.com/app-store/review/guidelines/#privacy).
 
 **Find departures.** In Customer.io open **Profile activity → Anonymous**. The server uses [anonymous events](https://docs.customer.io/messaging/people/anonymous/) instead of creating an extra Person for every installation. Customer.io holds unlinked events for up to 30 days. After linking, find Anonymous Data Merged in Identified or review the existing contact's activity. Exact same-person identification across installs cannot be inferred.
 
-After applying both draft migrations, run the backend's `docs/guest_dropoff.sql` in the private Supabase SQL editor. The service role, anonymous clients and signed-in clients have no read access to `analytics_private.guest_dropoff`. That report includes the random Customer.io alias, timeline, last meaningful step, capture and message milestones, attempted signup and verified signup. A linked signup is a verified backend association. Customer.io delivery can lag. No email, text, account or project identifier is included. Inactivity means 24 hours since the last event, and changes on return. An existing account login, switching devices, offline usage and expiring IDs can all appear as departures. Count random guest journeys, not installations or unique people. First open is the first observed use with active guest or account analytics. Older builds and returning installations can skip the welcome screen.
+After applying both migrations, run the backend's `docs/guest_dropoff.sql` in the private Supabase SQL editor. The service role, anonymous clients and signed-in clients have no read access to `analytics_private.guest_dropoff`. That report includes the random Customer.io alias, timeline, last meaningful step, capture and message milestones, attempted signup and verified signup. A linked signup is a verified backend association. Customer.io delivery can lag. No email, text, account or project identifier is included. Inactivity means 24 hours since the last event, and changes on return. An existing account login, switching devices, offline usage and expiring IDs can all appear as departures. Count random guest journeys, not installations or unique people. First open is the first observed use with active guest or account analytics. Older builds and returning installations can skip the welcome screen.
 
 ```sql
 select last_step, count(*) as guest_ids
@@ -45,7 +45,7 @@ The non-sending `tests/analytics/live_guest_receipt.py` script uses simulated Au
 
 ## Account settings
 
-The only analytics UI in this draft is **Disable app analytics** under Home options → Manage Account. Its off position means the user has not opted out. Delivery also depends on the server preference and configuration. Registration can associate guest activity with a verified account. A regular login discards the guest journey.
+The only analytics UI in builds 28 and 29 is **Disable app analytics** under Home options → Manage Account. Its off position means the user has not opted out. Delivery also depends on the server preference and configuration. Registration can associate guest activity with a verified account. A regular login discards the guest journey.
 
 The existing `notice_version` field identifies the app variant. `ios-guest-no-ui-v3` and `ios-account-switch-v3` indicate that guests have no controls and signed-in homeowners have a switch. Neither value asserts disclosure or consent. The API also accepts the prior draft versions for compatibility, including pending withdrawals.
 
@@ -63,7 +63,13 @@ The app first posts an empty batch to `POST /api/v1/analytics/account` with `not
 
 Restoring a session on its own only reads `GET /api/v1/analytics/preference`. A matching signup receipt can resume the account check across relaunch. Without a match an older session waits for login or password completion. The regular `POST /api/v1/analytics/events` endpoint handles switch changes and existing explicit choices. Legacy totals-only preferences remain effective until changed. The report recalculates from stored operations. Opting out immediately stops local collection and clears the device queue. Server changes apply after sync. If signed out while offline, an unsent withdrawal retries only for the same owner on return. An opt-out does not erase service records or previously delivered activity.
 
-**Before rollout** review the default-on data flow against [Apple guidelines 5.1.1 and 5.1.2](https://developer.apple.com/app-store/review/guidelines/#privacy), including the separate requirements for disclosure and third-party sharing. The manifest and a developer assessment of legal basis do not establish Apple approval. Publish matching privacy information and review App Store Connect answers for linked Analytics purposes. Apply the account migration before deploying the API. Validate with a non-sending internal identity before any public release. The live service does not implement these new endpoints.
+**Before rollout** review the default-on data flow against [Apple guidelines 5.1.1 and 5.1.2](https://developer.apple.com/app-store/review/guidelines/#privacy), including the separate requirements for disclosure and third-party sharing. The manifest and a developer assessment of legal basis do not establish Apple approval. Publish matching privacy information and review App Store Connect answers for linked Analytics purposes. Validate with a non-sending internal identity before any public release.
+
+**Deployment order**
+
+1. Apply `20261218154851_account_analytics_default.sql` followed by `20261218154858_guest_analytics.sql` before updating the API. Both versions are recorded in the TakeShapeApp migration history.
+2. Set `CUSTOMER_IO_GUEST_MODE` to match the intended `CUSTOMER_IO_DELIVERY_MODE` before rollout. A mismatch rejects guest tracking with HTTP 403. Builds 28 and 29 discard the current guest journey on that response.
+3. Deploy the processor. Verify both POST routes, guest and account receipts, deduplication, withdrawal and delivery with a suppressed test profile. Never replay the migrations during an application rollback.
 
 ## Architecture and identity
 
