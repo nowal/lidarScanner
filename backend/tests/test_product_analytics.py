@@ -143,7 +143,7 @@ async def test_preferences_only_use_verified_user_and_no_cache(monkeypatch):
         return {'id': owner}
     def read(request):
         assert request.url.params['auth_user_id'] == 'eq.' + owner
-        assert request.url.params['select'] == 'consent,totals_only,consent_updated_at'
+        assert request.url.params['select'] == 'consent,totals_only,consent_updated_at,account_default_at'
         return httpx.Response(200, json=[{'consent':False, 'totals_only':True}])
     monkeypatch.setattr(analytics,'verified_user',verify)
     async with httpx.AsyncClient(transport=httpx.MockTransport(read),base_url='https://db.invalid') as db:
@@ -171,3 +171,111 @@ async def test_totals_do_not_authorize_collection(monkeypatch):
         assert (await client.post(url, json=data)).status_code == 202
         assert (await client.post(url, json=dict(data,consent=True))).status_code == 422
         assert (await client.post(url, json=dict(data,events=[event()]))).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_default_requires_known_ui_and_verified_owner_without_claiming_consent(monkeypatch):
+    monkeypatch.setattr(analytics.supabase_store, 'enabled', lambda: True)
+    user = {'id': str(uuid4()), 'is_anonymous': True, 'email': 'internal@example.invalid'}
+    calls = []
+
+    async def verify(token):
+        assert token == 'proof'
+        return user
+
+    async def lookup(owner):
+        assert owner == user['id']
+        return user.get('homeowner')
+
+    async def rpc(name, body):
+        assert name == 'analytics_account_v1'
+        assert body['p_user'] == user['id'] and 'p_consent' not in body
+        assert 'subject_secret' not in body
+        calls.append(body)
+        return {'accepted': [], 'preference': {'consent': False, 'account_default_at': user['email_confirmed_at']}}
+
+    monkeypatch.setattr(analytics, 'verified_user', verify)
+    monkeypatch.setattr(analytics.supabase_store, 'resolve_homeowner', lookup)
+    monkeypatch.setattr(analytics, 'rpc', rpc)
+    data = dict(subject_id=str(uuid4()), subject_secret=str(uuid4()), notice_version='ios-account-switch-v3')
+    url = '/api/v1/analytics/account'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+        assert (await client.post(url, json=data)).status_code == 401
+        client.headers['X-Homeowner-Token'] = 'proof'
+        assert (await client.post(url, json=data)).status_code == 403
+        user['is_anonymous'] = False
+        assert (await client.post(url, json=data)).status_code == 403
+        user['email_confirmed_at'] = datetime.now(timezone.utc).isoformat()
+        assert (await client.post(url, json=data)).status_code == 403
+        user['homeowner'] = {'id': str(uuid4())}
+        for changes in [dict(notice_version='wrong'), dict(consent=True), dict(auth_user_id=user['id']),
+                        dict(events=[event()]), dict(account_default_at='2026-12-15T00:00:00')]:
+            assert (await client.post(url, json=data | changes)).status_code == 422
+        assert not calls
+        assert (await client.post(url, json=data)).status_code == 202
+        assert calls[0]['p_default_at'] is None and calls[0]['p_events'] == []
+        data.update(account_default_at=user['email_confirmed_at'], events=[event()])
+        assert (await client.post(url, json=data)).status_code == 202
+        assert len(calls[1]['p_events']) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivery_honors_single_account_preference_and_internal_allowlist(monkeypatch):
+    # Exercise the real Customer.io request builder using only in-memory transports.
+    owner, homeowner = str(uuid4()), str(uuid4())
+    email = 'internal@example.invalid'
+    when = datetime.now(timezone.utc).isoformat()
+    record = dict(auth_user_id=owner, consent=False, deleting=False, account_default_at=when)
+    row = dict(event(), auth_user_id=owner)
+    for key in ['CUSTOMER_IO_SITE_ID', 'CUSTOMER_IO_TRACK_API_KEY', 'CUSTOMER_IO_APP_API_KEY']:
+        monkeypatch.setenv(key, 'fake-internal')
+    monkeypatch.setattr(settings, 'supabase_url', 'https://identity.invalid')
+    monkeypatch.setattr(settings, 'supabase_service_role_key', 'internal')
+    monkeypatch.setenv('CUSTOMER_IO_DELIVERY_MODE', 'internal')
+    monkeypatch.setenv('CUSTOMER_IO_TEST_EMAILS', 'other@example.invalid')
+    deliveries = []
+    revoked_during_lookup = False
+
+    async def lookup(user):
+        assert user == owner
+        return {'id': homeowner}
+
+    def respond(request):
+        if request.url.host == 'identity.invalid':
+            assert request.url.path.endswith(owner)
+            return httpx.Response(200, json=dict(email=email, email_confirmed_at=when, is_anonymous=False))
+        if request.url.path.endswith('/analytics_people'):
+            assert request.url.params['auth_user_id'] == 'eq.' + owner
+            if request.method == 'PATCH':
+                assert request.url.params['account_default_at'] == 'eq.' + when
+                assert request.headers['Prefer'] == 'return=representation'
+                if revoked_during_lookup:
+                    return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[record])
+        if request.method == 'GET':
+            assert request.url.params['email'] == email
+            return httpx.Response(200, json={'results': [{'cio_id': 'qa-existing'}]})
+        deliveries.append(request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(analytics.supabase_store, 'resolve_homeowner', lookup)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url='https://db.invalid') as client:
+        monkeypatch.setattr(analytics.supabase_store, '_rest', lambda: client)
+        cio = analytics.CustomerIO(client)
+        with pytest.raises(ValueError, match='outside_internal_allowlist'):
+            await analytics.deliver_row(row, cio)
+        assert not deliveries
+        monkeypatch.setenv('CUSTOMER_IO_TEST_EMAILS', email)
+        await analytics.deliver_row(row, cio)
+        assert [r.method for r in deliveries] == ['PUT', 'POST']
+        assert deliveries[1].url.path.endswith('/cio_qa-existing/events')
+        assert row['id'].encode() in deliveries[1].content
+        assert all(email.encode() not in r.content and b'consent' not in r.content for r in deliveries)
+        revoked_during_lookup = True
+        with pytest.raises(ValueError, match='analytics_disabled'):
+            await analytics.deliver_row(row, cio)
+        assert len(deliveries) == 2
+        record['account_default_at'] = None
+        with pytest.raises(ValueError, match='analytics_disabled'):
+            await analytics.deliver_row(row, cio)
+        assert len(deliveries) == 2
